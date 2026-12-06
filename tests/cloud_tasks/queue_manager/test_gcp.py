@@ -149,6 +149,7 @@ def gcp_config():
         project_id="test-project",
         queue_name="test-queue",
         credentials_file=None,  # Test with default credentials
+        runner_service_account=None,
         exactly_once_queue=False,
     )
 
@@ -300,6 +301,7 @@ async def test_receive_messages_exactly_once(mock_pubsub_client):
         project_id="test-project",
         queue_name="test-queue",
         credentials_file=None,
+        runner_service_account=None,
         exactly_once_queue=True,
     )
     queue = GCPPubSubQueue(config)
@@ -329,6 +331,7 @@ async def test_cancel_streaming_pull_exactly_once(mock_pubsub_client):
         project_id="test-project",
         queue_name="test-queue",
         credentials_file=None,
+        runner_service_account=None,
         exactly_once_queue=True,
     )
     queue = GCPPubSubQueue(config)
@@ -757,6 +760,7 @@ async def test_initialization_with_project_id_kwarg(mock_pubsub_client):
             queue_name="test-queue",
             project_id="default-project",
             credentials_file=None,  # Use default credentials
+            runner_service_account=None,
         ),
         project_id="override-project",
     )
@@ -1003,7 +1007,10 @@ async def test_construction_does_not_read_pubsub(
 
     queue = GCPPubSubQueue(
         gcp_config=MagicMock(
-            queue_name="test-queue", project_id="test-project", credentials_file=None
+            queue_name="test-queue",
+            project_id="test-project",
+            credentials_file=None,
+            runner_service_account=None,
         )
     )
 
