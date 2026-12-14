@@ -1377,3 +1377,44 @@ def test_read_reply_accepts_a_piped_answer() -> None:
     """
     with patch("sys.stdin.isatty", return_value=False), patch("builtins.input", return_value="yes"):
         assert _read_reply("confirm: ") == "yes"
+
+
+def test_run_argv_list_instance_types_explains_when_nothing_matches(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With no matching type, list_instance_types explains which constraints ruled them out."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    offered = {"n2-standard-4": {"name": "n2-standard-4", "vcpu": 4}}
+    mock_im = MagicMock()
+    mock_im.get_available_instance_types = AsyncMock(
+        side_effect=lambda constraints=None: {} if constraints else offered
+    )
+    mock_im.describe_rejected_instance_types = MagicMock(
+        return_value=["n2-standard-4: min_cpu needs >= 8, has 4"]
+    )
+    mock_im.explain_no_instance_types = AsyncMock(
+        return_value=["No instance type meets the requirements.", "  min_cpu: needs >= 8"]
+    )
+
+    with patch(
+        "cloud_tasks.cli.create_instance_manager", new_callable=AsyncMock, return_value=mock_im
+    ):
+        code = run_argv(
+            [
+                "list_instance_types",
+                "--config",
+                str(config_path),
+                "--provider",
+                "gcp",
+                "--min-cpu",
+                "8",
+                "--explain",
+            ]
+        )
+
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "1 of the 1 instance types offered are ruled out by the constraints:" in out
+    assert "  n2-standard-4: min_cpu needs >= 8, has 4" in out
+    assert "No instance types found\nNo instance type meets the requirements.\n  min_cpu" in out

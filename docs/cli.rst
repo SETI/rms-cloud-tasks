@@ -427,6 +427,21 @@ Additional options:
                   ``vcpu`` are supported.
 --limit N         Limit the number of results to the first ``N`` after sorting
 --detail          Show detailed information
+--explain         Before the list, show every instance type the instance type selection
+                  options rule out, and which of them it fails
+
+If no instance type meets the selection options, the command says which options not one
+instance type offered satisfies, and the fewest changes that would allow one. The ``run``
+command logs the same explanation, and with ``-vv`` also logs, for each instance type, the
+options that ruled it out. For example:
+
+.. code-block:: none
+
+   $ cloud_tasks list_instance_types --provider gcp --instance-types "n2-.*" --min-memory-per-task 16 --cpus-per-task 1 --explain
+   ...
+   n2-highcpu-8: min_memory_per_task needs >= 16, has 1
+   n2-standard-8: min_memory_per_task needs >= 16, has 4
+   ...
 
 Examples:
 

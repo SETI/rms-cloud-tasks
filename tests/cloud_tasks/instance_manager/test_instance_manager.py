@@ -1,6 +1,8 @@
 """Tests for cloud_tasks.instance_manager: InstanceManager and provider factory."""
 
+import logging
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -715,6 +717,120 @@ class TestDescribeConstraintRelaxations:
         assert lines == [
             "architecture would have to accept X86_64, and 2 instance type(s) would match"
         ]
+
+
+class TestExplainInstanceTypeSelection:
+    """Validates the per-type and boot disk explanations of what the constraints rule out."""
+
+    @pytest.fixture
+    def instance_manager(self) -> InstanceManager:
+        """A concrete instance manager; only the base class methods are exercised."""
+        return _concrete_instance_manager()
+
+    @pytest.fixture
+    def instance_types(self) -> list[dict]:
+        """Two GCP-style instance types with different boot disk support."""
+        return [
+            {
+                "name": "n2-standard-4",
+                "vcpu": 4,
+                "mem_gb": 16,
+                "local_ssd_gb": 0,
+                "architecture": "X86_64",
+                "supports_spot": True,
+                "supported_boot_disk_types": ["pd-standard", "pd-balanced"],
+            },
+            {
+                "name": "c4-standard-4",
+                "vcpu": 4,
+                "mem_gb": 15,
+                "local_ssd_gb": 0,
+                "architecture": "X86_64",
+                "supports_spot": True,
+                "supported_boot_disk_types": ["hd-balanced"],
+            },
+        ]
+
+    def test_boot_disk_types_rule_out_types_that_support_none_of_them(
+        self, instance_manager, instance_types
+    ):
+        """An instance type that can't use any configured boot disk type can't be started."""
+        n2, c4 = instance_types
+        constraints = {"boot_disk_types": ["pd-balanced"]}
+        assert instance_manager._instance_matches_constraints(n2, constraints)
+        assert not instance_manager._instance_matches_constraints(c4, constraints)
+
+    def test_boot_disk_types_only_apply_when_the_provider_says_what_is_supported(
+        self, instance_manager, instance_types
+    ):
+        """A provider that doesn't report boot disk support isn't filtered on it."""
+        n2 = dict(instance_types[0])
+        del n2["supported_boot_disk_types"]
+        assert instance_manager._instance_matches_constraints(
+            n2, {"boot_disk_types": ["hd-balanced"]}
+        )
+
+    def test_unmet_boot_disk_types_are_reported(self, instance_manager, instance_types):
+        """Boot disk types that no instance type supports are named, with what is supported."""
+        lines = instance_manager.describe_unmet_constraints(
+            instance_types, {"boot_disk_types": "pd-extreme"}
+        )
+        assert lines == [
+            "boot_disk_types: needs pd-extreme, available: hd-balanced, pd-standard, pd-balanced"
+        ]
+
+    def test_describe_rejected_instance_types_names_each_failed_constraint(
+        self, instance_manager, instance_types
+    ):
+        """Each rejected type gets one line naming every constraint it fails."""
+        lines = instance_manager.describe_rejected_instance_types(
+            instance_types,
+            {"boot_disk_types": ["pd-balanced"], "min_total_memory": 16, "max_cpu": 8},
+        )
+        assert lines == [
+            "c4-standard-4: min_total_memory needs >= 16, has 15; "
+            "boot_disk_types needs pd-balanced, has hd-balanced"
+        ]
+
+    def test_describe_rejected_instance_types_is_empty_when_all_match(
+        self, instance_manager, instance_types
+    ):
+        """Nothing is listed when nothing is ruled out."""
+        assert instance_manager.describe_rejected_instance_types(instance_types, {}) == []
+
+    @pytest.mark.asyncio
+    async def test_explain_no_instance_types_returns_the_explanation(
+        self, instance_manager, instance_types
+    ):
+        """The explanation names the constraint no type meets and what would allow one."""
+        instance_manager.get_available_instance_types = AsyncMock(
+            return_value={info["name"]: info for info in instance_types}
+        )
+
+        lines = await instance_manager.explain_no_instance_types({"min_cpu": 8})
+
+        assert lines[0] == (
+            "No instance type meets the requirements. Of the 2 instance types offered here:"
+        )
+        assert "    min_cpu: needs >= 8, closest available 4" in lines
+        assert any("min_cpu would have to come down from 8 to 4" in line for line in lines)
+
+    @pytest.mark.asyncio
+    async def test_report_no_instance_types_logs_the_explanation_and_each_type(
+        self, instance_manager, instance_types, caplog
+    ):
+        """The run logs the summary as errors and the per-type detail at debug level."""
+        instance_manager.get_available_instance_types = AsyncMock(
+            return_value={info["name"]: info for info in instance_types}
+        )
+
+        with caplog.at_level(logging.DEBUG):
+            await instance_manager._report_no_instance_types({"min_cpu": 8})
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        debugs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
+        assert errors[0].startswith("No instance type meets the requirements")
+        assert "Ruled out n2-standard-4: min_cpu needs >= 8, has 4" in debugs
 
 
 class TestZoneSelection:
