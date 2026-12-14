@@ -15,6 +15,7 @@ from cloud_tasks.common.logging_config import (
     MicrosecondFormatter,
     add_log_file,
     configure_logging,
+    remove_log_file,
     set_console_log_level,
     wrap_log_text,
 )
@@ -343,3 +344,43 @@ def test_set_console_log_level_without_our_console_handler(
     set_console_log_level(logging.DEBUG)
 
     assert root.level == logging.DEBUG
+
+
+def test_set_console_log_level_without_our_console_handler_keeps_the_file(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """With the console handler replaced, a quieter console still lets DEBUG reach the file."""
+    root = configure_logging(level=logging.WARNING)
+    file_handler = add_log_file(tmp_path / "run.log", logging.DEBUG)
+    root.handlers = [logging.StreamHandler(io.StringIO()), file_handler]
+
+    set_console_log_level(logging.ERROR)
+
+    assert root.level == logging.DEBUG
+
+
+def test_notset_handler_level_passes_everything(preserve_logging_state: None) -> None:
+    """A console set to NOTSET accepts every record, so the root must pass them all."""
+    root = configure_logging(level=logging.WARNING)
+
+    set_console_log_level(logging.NOTSET)
+
+    assert root.level == logging.NOTSET
+    assert root.isEnabledFor(logging.DEBUG)
+
+
+def test_remove_log_file_detaches_and_closes_it(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """Removing the file restores the console's level on the root and closes the file."""
+    root = configure_logging(level=logging.WARNING)
+    handler = add_log_file(tmp_path / "run.log", logging.DEBUG)
+    assert root.level == logging.DEBUG
+
+    remove_log_file(handler)
+    remove_log_file(handler)  # a second call does nothing
+
+    assert handler not in root.handlers
+    assert root.level == logging.WARNING
+    assert isinstance(handler, logging.FileHandler)
+    assert handler.stream is None

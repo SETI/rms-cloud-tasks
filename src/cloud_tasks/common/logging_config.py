@@ -79,17 +79,26 @@ def _find_handler(name: str) -> logging.Handler | None:
     return None
 
 
-def _update_root_level() -> None:
+def _update_root_level(console_level: int | None = None) -> None:
     """Set the root logger to the most verbose level any of our handlers wants.
 
     Each handler filters to its own level, but a record the root logger drops never
     reaches any handler, so the root must pass everything the most verbose one needs.
+    A handler at NOTSET accepts every record, so it counts as the most verbose level.
+
+    Parameters:
+        console_level: The console level to use when configure_logging's console
+            handler is not attached (for example, because a caller replaced it).
     """
-    levels = [
-        handler.level
-        for name in (_CONSOLE_HANDLER_NAME, _FILE_HANDLER_NAME)
-        if (handler := _find_handler(name)) is not None and handler.level != logging.NOTSET
-    ]
+    levels = []
+    console_handler = _find_handler(_CONSOLE_HANDLER_NAME)
+    if console_handler is not None:
+        levels.append(console_handler.level)
+    elif console_level is not None:
+        levels.append(console_level)
+    file_handler = _find_handler(_FILE_HANDLER_NAME)
+    if file_handler is not None:
+        levels.append(file_handler.level)
     if levels:
         logging.getLogger().setLevel(min(levels))
 
@@ -161,7 +170,8 @@ def set_console_log_level(level: int) -> None:
     """
     handler = _find_handler(_CONSOLE_HANDLER_NAME)
     if handler is None:
-        logging.getLogger().setLevel(level)
+        # Whatever replaced the console handler is governed by the root level
+        _update_root_level(console_level=level)
         return
     handler.setLevel(level)
     _update_root_level()
@@ -197,6 +207,20 @@ def add_log_file(path: str | os.PathLike[str], level: int = logging.DEBUG) -> lo
     root_logger.addHandler(file_handler)
     _update_root_level()
     return file_handler
+
+
+def remove_log_file(handler: logging.Handler) -> None:
+    """Stop writing to a log file added by add_log_file, and close it.
+
+    Parameters:
+        handler: The handler add_log_file returned. Nothing is done if it has already
+            been removed.
+    """
+    root_logger = logging.getLogger()
+    if handler in root_logger.handlers:
+        root_logger.removeHandler(handler)
+        handler.close()
+        _update_root_level()
 
 
 #: Width to wrap logged prose to. Log lines already carry a timestamp and a level, so this
