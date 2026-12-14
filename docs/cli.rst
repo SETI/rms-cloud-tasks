@@ -437,10 +437,10 @@ options that ruled it out. For example:
 
 .. code-block:: none
 
-   $ cloud_tasks list_instance_types --provider gcp --instance-types "n2-.*" --min-memory-per-task 16 --cpus-per-task 1 --explain
+   $ cloud_tasks list_instance_types --provider gcp --instance-types "n2-.*" --min-memory-per-cpu 16 --explain
    ...
-   n2-highcpu-8: min_memory_per_task needs >= 16, has 1
-   n2-standard-8: min_memory_per_task needs >= 16, has 4
+   n2-highcpu-8: min_memory_per_cpu needs >= 16, has 1
+   n2-standard-8: min_memory_per_cpu needs >= 16, has 4
    ...
 
 Examples:

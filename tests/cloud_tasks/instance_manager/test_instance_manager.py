@@ -728,7 +728,7 @@ class TestExplainInstanceTypeSelection:
         return _concrete_instance_manager()
 
     @pytest.fixture
-    def instance_types(self) -> list[dict]:
+    def instance_types(self) -> list[dict[str, Any]]:
         """Two GCP-style instance types with different boot disk support."""
         return [
             {
@@ -752,8 +752,8 @@ class TestExplainInstanceTypeSelection:
         ]
 
     def test_boot_disk_types_rule_out_types_that_support_none_of_them(
-        self, instance_manager, instance_types
-    ):
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """An instance type that can't use any configured boot disk type can't be started."""
         n2, c4 = instance_types
         constraints = {"boot_disk_types": ["pd-balanced"]}
@@ -761,8 +761,8 @@ class TestExplainInstanceTypeSelection:
         assert not instance_manager._instance_matches_constraints(c4, constraints)
 
     def test_boot_disk_types_only_apply_when_the_provider_says_what_is_supported(
-        self, instance_manager, instance_types
-    ):
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """A provider that doesn't report boot disk support isn't filtered on it."""
         n2 = dict(instance_types[0])
         del n2["supported_boot_disk_types"]
@@ -780,8 +780,8 @@ class TestExplainInstanceTypeSelection:
         ]
 
     def test_describe_rejected_instance_types_names_each_failed_constraint(
-        self, instance_manager, instance_types
-    ):
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """Each rejected type gets one line naming every constraint it fails."""
         lines = instance_manager.describe_rejected_instance_types(
             instance_types,
@@ -793,17 +793,17 @@ class TestExplainInstanceTypeSelection:
         ]
 
     def test_describe_rejected_instance_types_is_empty_when_all_match(
-        self, instance_manager, instance_types
-    ):
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """Nothing is listed when nothing is ruled out."""
         assert instance_manager.describe_rejected_instance_types(instance_types, {}) == []
 
     @pytest.mark.asyncio
     async def test_explain_no_instance_types_returns_the_explanation(
-        self, instance_manager, instance_types
-    ):
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """The explanation names the constraint no type meets and what would allow one."""
-        instance_manager.get_available_instance_types = AsyncMock(
+        instance_manager.get_available_instance_types = AsyncMock(  # type: ignore[method-assign]
             return_value={info["name"]: info for info in instance_types}
         )
 
@@ -817,10 +817,13 @@ class TestExplainInstanceTypeSelection:
 
     @pytest.mark.asyncio
     async def test_report_no_instance_types_logs_the_explanation_and_each_type(
-        self, instance_manager, instance_types, caplog
-    ):
+        self,
+        instance_manager: InstanceManager,
+        instance_types: list[dict[str, Any]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         """The run logs the summary as errors and the per-type detail at debug level."""
-        instance_manager.get_available_instance_types = AsyncMock(
+        instance_manager.get_available_instance_types = AsyncMock(  # type: ignore[method-assign]
             return_value={info["name"]: info for info in instance_types}
         )
 
@@ -831,6 +834,35 @@ class TestExplainInstanceTypeSelection:
         debugs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
         assert errors[0].startswith("No instance type meets the requirements")
         assert "Ruled out n2-standard-4: min_cpu needs >= 8, has 4" in debugs
+
+    def test_unknown_boot_disk_support_counts_as_meeting_the_constraint(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A type that doesn't report disk support isn't counted against boot_disk_types.
+
+        Otherwise a summary over many types could say no type meets boot_disk_types when
+        one of them, whose support isn't known, was only ruled out by something else.
+        """
+        unknown = dict(instance_types[0], name="unknown-disks", vcpu=2)
+        del unknown["supported_boot_disk_types"]
+        c4 = instance_types[1]
+        lines = instance_manager.describe_unmet_constraints(
+            [unknown, c4], {"boot_disk_types": ["pd-balanced"], "min_cpu": 4}
+        )
+        assert lines == []
+
+    def test_boot_disk_relaxation_counts_only_types_with_the_quoted_support(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Accepting one type's boot disks doesn't let in a type that supports others."""
+        lines = instance_manager.describe_constraint_relaxations(
+            instance_types, {"boot_disk_types": ["pd-extreme"]}
+        )
+        # Before, both instance types were counted, though c4 supports only hd-balanced
+        assert lines == [
+            "boot_disk_types would have to accept pd-standard, pd-balanced, and 1 instance "
+            "type(s) would match"
+        ]
 
 
 class TestZoneSelection:

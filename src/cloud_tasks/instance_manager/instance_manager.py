@@ -451,16 +451,22 @@ class InstanceManager(ABC):
         # which then reports that no prices were found rather than why.
         boot_disk_types = constraints.get("boot_disk_types")
         supported_boot_disk_types = instance_info.get("supported_boot_disk_types")
-        if boot_disk_types and supported_boot_disk_types is not None:
+        if boot_disk_types:
             if isinstance(boot_disk_types, str):
                 boot_disk_types = [boot_disk_types]
-            check(
-                "boot_disk_types",
-                ", ".join(boot_disk_types),
-                ", ".join(supported_boot_disk_types) or "none",
-                any(t in supported_boot_disk_types for t in boot_disk_types),
-                None,
-            )
+            if supported_boot_disk_types is None:
+                # Support isn't known, so the instance type isn't ruled out; it is still
+                # recorded as meeting the constraint, so that a summary over many types
+                # doesn't report the constraint as met by none of them
+                check("boot_disk_types", ", ".join(boot_disk_types), "unknown", True, None)
+            else:
+                check(
+                    "boot_disk_types",
+                    ", ".join(boot_disk_types),
+                    ", ".join(supported_boot_disk_types) or "none",
+                    any(t in supported_boot_disk_types for t in boot_disk_types),
+                    None,
+                )
 
         # Only asking for spot instances requires an instance type that offers them. Asking
         # for on-demand instances says nothing about spot, and requiring spot support for a
@@ -645,8 +651,11 @@ class InstanceManager(ABC):
             total = 0
             for failed in group:
                 if all(
-                    check.prefer_larger is None
-                    or (check.actual >= targets[check.name]) == bool(check.prefer_larger)
+                    # A constraint with no ordering is relaxed to accept exactly the
+                    # value quoted, so only instance types with that value are let in
+                    check.actual == targets[check.name]
+                    if check.prefer_larger is None
+                    else (check.actual >= targets[check.name]) == bool(check.prefer_larger)
                     or check.actual == targets[check.name]
                     for check in failed
                 ):
@@ -726,8 +735,9 @@ class InstanceManager(ABC):
 
         Every instance type the provider offers is listed again here, without the
         constraints, so the explanation can say which constraints not one of them
-        satisfies. That is the only part of the configuration worth changing: a
-        constraint that some instance type meets is not what emptied the list.
+        satisfies, and, since constraints that are each met by some instance type can
+        still be impossible to meet together, the smallest groups of constraints that
+        would have to be relaxed to allow one.
 
         Parameters:
             constraints: The constraints that selected nothing

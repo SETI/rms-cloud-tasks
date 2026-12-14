@@ -2077,7 +2077,7 @@ async def list_instance_types_cmd(args: argparse.Namespace, config: Config) -> N
         constraints = vars(args)
         instances = await instance_manager.get_available_instance_types(constraints)
 
-        if getattr(args, "explain", False):
+        if args.explain:
             all_instances = await instance_manager.get_available_instance_types()
             rejected = instance_manager.describe_rejected_instance_types(
                 all_instances.values(), constraints
