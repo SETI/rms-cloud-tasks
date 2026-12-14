@@ -158,8 +158,8 @@ def exception_worker_function(task_id: str, task_data: dict[str, Any], worker: W
 async def test_handle_results_process_exception(
     worker: Any, mock_queue: Any, retry_on_exception: bool
 ) -> None:
-    # Patch MP_CTX.Process to avoid real multiprocessing
-    with patch("cloud_tasks.worker.worker.MP_CTX.Process") as mock_process_cls:
+    # Patch the task process class to avoid real multiprocessing
+    with patch("cloud_tasks.worker.worker._TASK_PROCESS_CLASS") as mock_process_cls:
         mock_proc = MagicMock()
         # Simulate process is alive when result is processed (so exception path is taken)
         mock_proc.is_alive.return_value = True
@@ -397,7 +397,7 @@ async def test_create_single_task_process(mock_worker_function: Any) -> None:
     """Test creating a single task process."""
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "jid"]):
         with (
-            patch("cloud_tasks.worker.worker.MP_CTX.Process") as mock_process,
+            patch("cloud_tasks.worker.worker._TASK_PROCESS_CLASS") as mock_process,
             patch("cloud_tasks.worker.worker.MP_CTX.Queue") as mock_queue_cls,
             patch("cloud_tasks.worker.worker.logger") as mock_logger,
         ):
@@ -955,7 +955,7 @@ async def test_tasks_to_skip_and_limit(mock_worker_function):
         with (
             patch("cloud_tasks.worker.worker.create_queue") as mock_create_queue,
             patch("cloud_tasks.worker.worker.MP_CTX.Queue") as mock_mp_queue_cls,
-            patch("cloud_tasks.worker.worker.MP_CTX.Process") as mock_process_cls,
+            patch("cloud_tasks.worker.worker._TASK_PROCESS_CLASS") as mock_process_cls,
             patch("cloud_tasks.worker.worker.logger") as mock_logger,
             patch.object(Worker, "_wait_for_shutdown", new_callable=AsyncMock) as mock_wait,
         ):

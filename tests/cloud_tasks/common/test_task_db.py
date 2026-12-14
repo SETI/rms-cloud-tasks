@@ -1,5 +1,6 @@
 """Tests for cloud_tasks.common.task_db."""
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -258,3 +259,53 @@ def test_context_manager_closes_on_exit(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError) as exc_info:
         db.get_total_tasks()
     assert "closed" in str(exc_info.value).lower()
+
+
+def test_update_task_from_event_records_peak_memory(tmp_path: Path) -> None:
+    """A task event's peak_memory_gb is stored in the tasks table."""
+    db = TaskDatabase(str(tmp_path / "test.db"))
+    db.insert_task("t1", {})
+    db.update_task_from_event(
+        {
+            "event_type": "task_exited",
+            "task_id": "t1",
+            "retry": False,
+            "elapsed_time": 3.0,
+            "exit_code": -9,
+            "peak_memory_gb": 7.5,
+        }
+    )
+    (task,) = db.get_tasks_by_status("exited_without_status")
+    assert task["peak_memory_gb"] == 7.5
+    db.close()
+
+
+def test_older_database_gains_the_peak_memory_column(tmp_path: Path) -> None:
+    """A database made before peak_memory_gb existed is given the column when opened."""
+    db_path = tmp_path / "old.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "CREATE TABLE tasks (task_id TEXT PRIMARY KEY, task_data TEXT, status TEXT, "
+        "retry BOOLEAN, enqueued_at TIMESTAMP, started_at TIMESTAMP, completed_at TIMESTAMP, "
+        "elapsed_time REAL, hostname TEXT, result TEXT, exception TEXT, exit_code INTEGER)"
+    )
+    conn.execute("INSERT INTO tasks (task_id, task_data, status) VALUES ('t1', '{}', 'pending')")
+    conn.commit()
+    conn.close()
+
+    db = TaskDatabase(str(db_path))
+    db.update_task_from_event(
+        {
+            "event_type": "task_completed",
+            "task_id": "t1",
+            "retry": False,
+            "elapsed_time": 1.0,
+            "result": "ok",
+            "peak_memory_gb": 0.25,
+        }
+    )
+    (task,) = db.get_tasks_by_status("completed")
+    assert task["peak_memory_gb"] == 0.25
+    db.close()
+    # Opening it again does not try to add the column twice
+    TaskDatabase(str(db_path)).close()
