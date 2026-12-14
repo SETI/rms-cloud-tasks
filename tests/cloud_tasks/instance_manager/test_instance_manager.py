@@ -717,48 +717,6 @@ class TestDescribeConstraintRelaxations:
         ]
 
 
-class TestDescribeUnpricedInstanceTypes:
-    """Validates the message for instance types that qualify but have no price."""
-
-    def test_names_the_types_the_pricing_model_and_the_boot_disks(self) -> None:
-        """The message says how many types qualified, a few of them, and what was asked for."""
-        manager = _concrete_instance_manager()
-        manager._region = "us-central1"
-        types: dict[str, dict[str, Any]] = {f"c4-standard-{n}": {} for n in (2, 4, 8, 16, 32, 48)}
-
-        message = manager._describe_unpriced_instance_types(
-            types, {"use_spot": True, "boot_disk_types": "pd-balanced"}
-        )
-
-        assert message.startswith(
-            "6 instance type(s) meet the requirements (c4-standard-16, c4-standard-2, "
-            "c4-standard-32, c4-standard-4, c4-standard-48, and 1 more), but no spot price "
-            "was found for any of them in region us-central1 with boot disk type(s) "
-            "pd-balanced, so none can be chosen."
-        )
-
-    def test_on_demand_without_boot_disk_types(self) -> None:
-        """Without boot disk types, the message doesn't mention them."""
-        manager = _concrete_instance_manager()
-        manager._region = "us-east-1"
-
-        message = manager._describe_unpriced_instance_types({"m5.large": {}}, {})
-
-        assert "(m5.large), but no on-demand price was found" in message
-        assert "boot disk type(s)" not in message
-
-    def test_aws_single_boot_disk_type(self) -> None:
-        """AWS's single boot_disk_type setting is named like GCP's list."""
-        manager = _concrete_instance_manager()
-        manager._region = "us-east-1"
-
-        message = manager._describe_unpriced_instance_types(
-            {"m5.large": {}}, {"boot_disk_type": "gp2"}
-        )
-
-        assert "in region us-east-1 with boot disk type(s) gp2," in message
-
-
 class TestZoneSelection:
     """Validates how the permitted zones are recorded and rotated through."""
 
@@ -1117,3 +1075,45 @@ class TestBootDiskSizePerTask:
         # 8 vCPUs at 10 GB each is more than the 4 tasks at 10 GB each
         assert instance_manager._get_boot_disk_size(instance_info, constraints) == 80
         assert instance_manager._get_boot_disk_size(instance_info, {}) == 10
+
+
+class TestDescribeUnpricedInstanceTypes:
+    """Validates the message for instance types that qualify but have no price."""
+
+    def test_names_the_types_the_pricing_model_and_the_boot_disks(self) -> None:
+        """The message says how many types qualified, a few of them, and what was asked for."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-central1"
+        types: dict[str, dict[str, Any]] = {f"c4-standard-{n}": {} for n in (2, 4, 8, 16, 32, 48)}
+
+        message = manager._describe_unpriced_instance_types(
+            types, {"use_spot": True, "boot_disk_types": "pd-balanced"}
+        )
+
+        assert message.startswith(
+            "6 instance type(s) meet the requirements (c4-standard-16, c4-standard-2, "
+            "c4-standard-32, c4-standard-4, c4-standard-48, and 1 more), but no spot price "
+            "was found for any of them in region us-central1 with boot disk type(s) "
+            "pd-balanced, so none can be chosen."
+        )
+
+    def test_on_demand_without_boot_disk_types(self) -> None:
+        """Without boot disk types, the message doesn't mention them."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-east-1"
+
+        message = manager._describe_unpriced_instance_types({"m5.large": {}}, {})
+
+        assert "(m5.large), but no on-demand price was found" in message
+        assert "boot disk type(s)" not in message
+
+    def test_aws_single_boot_disk_type(self) -> None:
+        """AWS's single boot_disk_type setting is named like GCP's list."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-east-1"
+
+        message = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_type": "gp2"}
+        )
+
+        assert "in region us-east-1 with boot disk type(s) gp2," in message
