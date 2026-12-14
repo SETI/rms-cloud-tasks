@@ -129,9 +129,37 @@ async def test_handle_results(worker: Any, mock_queue: Any) -> None:
 @pytest.mark.asyncio
 async def test_check_termination_notice_aws(worker: Any) -> None:
     worker._data.provider = "AWS"
-    with patch("requests.get") as mock_get:
+    with patch("requests.put") as mock_put, patch("requests.get") as mock_get:
+        mock_put.return_value.status_code = 200
+        mock_put.return_value.text = "imds-token"
         mock_get.return_value.status_code = 200
         assert await worker._check_termination_notice() is True
+    # An instance that requires IMDSv2 answers 401 without the session token
+    assert mock_get.call_args.kwargs["headers"] == {"X-aws-ec2-metadata-token": "imds-token"}
+
+
+@pytest.mark.asyncio
+async def test_check_termination_notice_aws_none_scheduled(worker: Any) -> None:
+    """AWS answers 404 until an interruption is scheduled."""
+    worker._data.provider = "AWS"
+    with patch("requests.put") as mock_put, patch("requests.get") as mock_get:
+        mock_put.return_value.status_code = 200
+        mock_put.return_value.text = "imds-token"
+        mock_get.return_value.status_code = 404
+        assert await worker._check_termination_notice() is False
+
+
+@pytest.mark.asyncio
+async def test_check_termination_notice_aws_falls_back_to_imdsv1(worker: Any) -> None:
+    """Without a session token, the check is made with no token header (IMDSv1)."""
+    worker._data.provider = "AWS"
+    with (
+        patch("requests.put", side_effect=OSError("no token service")),
+        patch("requests.get") as mock_get,
+    ):
+        mock_get.return_value.status_code = 200
+        assert await worker._check_termination_notice() is True
+    assert mock_get.call_args.kwargs["headers"] == {}
 
 
 @pytest.mark.asyncio

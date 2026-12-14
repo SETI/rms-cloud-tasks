@@ -317,6 +317,19 @@ they can be terminated at any time by the cloud provider with little notice. Whe
 spot instances, the worker will monitor for the instance to be terminated and will attempt
 to notify all running worker processes so they can exit gracefully.
 
+When a termination notice arrives (GCP gives about 30 seconds of warning, AWS about two
+minutes), the worker:
+
+- logs a warning and sends a ``spot_termination`` event (see :ref:`worker_logging_events`);
+- sets ``worker_data.received_termination_notice`` for every task process; and
+- stops starting new tasks.
+
+Tasks that are still running when the instance goes are not acknowledged, so their queue
+messages become visible again and another worker runs them. When the job is run with the
+``run`` command, the pool manager then brings the pool back to size: a reclaimed GCP
+instance is stopped rather than deleted, and is started again; otherwise a replacement is
+created (see :ref:`config_zones`).
+
 To simulate a spot termination notice and subsequent forced shutdown of the compute
 instance, you can use the ``--simulate-spot-termination-after`` and
 ``--simulate-spot-termination-delay`` arguments or the

@@ -1006,6 +1006,29 @@ class Worker:
             queue_only=True,
         )
 
+    @staticmethod
+    def _aws_metadata_headers() -> dict[str, str]:
+        """Return the headers an AWS instance metadata request needs.
+
+        Instances that require IMDSv2 (the default for current AMIs) answer a request
+        without a session token with 401, so a token is requested first. If that fails,
+        no headers are returned and the request falls back to IMDSv1.
+
+        Returns:
+            dict[str, str]: The token header, or an empty dict.
+        """
+        try:
+            token_response = requests.put(
+                "http://169.254.169.254/latest/api/token",
+                headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
+                timeout=2,
+            )
+            if token_response.status_code == 200:
+                return {"X-aws-ec2-metadata-token": token_response.text}
+        except Exception:
+            pass  # Fall back to IMDSv1
+        return {}
+
     def _get_instance_identity(self) -> str:
         """Get the instance ID as known to the cloud provider.
 
@@ -1025,20 +1048,9 @@ class Worker:
         identity: str | None = None
         try:
             if self._data.provider == "AWS":
-                headers = {}
-                try:
-                    token_response = requests.put(
-                        "http://169.254.169.254/latest/api/token",
-                        headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
-                        timeout=2,
-                    )
-                    if token_response.status_code == 200:
-                        headers = {"X-aws-ec2-metadata-token": token_response.text}
-                except Exception:
-                    pass  # Fall back to IMDSv1
                 response = requests.get(
                     "http://169.254.169.254/latest/meta-data/instance-id",
-                    headers=headers,
+                    headers=self._aws_metadata_headers(),
                     timeout=2,
                 )
                 if response.status_code == 200:
@@ -1496,11 +1508,24 @@ class Worker:
                 return True
             return False
 
+        # The metadata request blocks for up to its timeout, and this runs every few
+        # seconds on the event loop that also feeds tasks and renews their leases.
+        return await asyncio.to_thread(self._query_termination_notice)
+
+    def _query_termination_notice(self) -> bool:
+        """Ask the provider's metadata server whether this instance is being reclaimed.
+
+        Returns:
+            True if the instance is scheduled for termination, False otherwise or if
+            the metadata server could not be reached.
+        """
         try:
             if self._data.provider == "AWS":
-                # AWS spot termination check
+                # AWS spot termination check. This returns 404 until an interruption is
+                # scheduled, and 401 without a token on an instance that requires IMDSv2.
                 response = requests.get(
                     "http://169.254.169.254/latest/meta-data/spot/instance-action",
+                    headers=self._aws_metadata_headers(),
                     timeout=2,
                 )
                 return response.status_code == 200
