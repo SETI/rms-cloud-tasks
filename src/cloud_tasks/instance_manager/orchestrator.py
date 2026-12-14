@@ -762,7 +762,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
           sent a keep-alive, and every active instance is overdue, the startup script
           is assumed to be broken: all instances are terminated and the job is aborted
           (keepalive_abort_reason is set). If other instances are alive, only the
-          overdue instance is terminated.
+          overdue instance is terminated. An instance the provider still reports as
+          starting at that point never booted, so it is assumed to be wedged in the
+          provider: it is terminated (the scaling loop replaces it if needed) and does
+          not count toward the decision to abort the job.
         - keepalive_timeout: How long after the most recent keep-alive event from an
           instance we wait for the next one. If it is exceeded the instance is assumed
           to have crashed and is terminated; the scaling loop will start a replacement
@@ -807,6 +810,22 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                         "assuming it has crashed and terminating it"
                     )
                     await self._terminate_keepalive_instance(instance)
+
+        # An instance the provider still reports as starting has never booted, so it has
+        # never run the startup script and its silence says nothing about whether the
+        # script works. It is wedged in the provider, not failing in our code: replace it,
+        # and leave it out of the decision below about aborting the job, which would
+        # otherwise blame the startup script for a capacity or provider problem.
+        wedged = [(i, s) for i, s in startup_overdue if i["state"] == "starting"]
+        for instance, silent_for in wedged:
+            self._logger.warning(
+                f"Instance '{instance['id']}' is still starting {silent_for:.0f} seconds after "
+                f"it was first seen (limit {self._keepalive_startup_timeout:.0f}); assuming "
+                "it is wedged and terminating it"
+            )
+            await self._terminate_keepalive_instance(instance)
+            del active[instance["id"]]
+        startup_overdue = [(i, s) for i, s in startup_overdue if i["state"] != "starting"]
 
         if not startup_overdue:
             return

@@ -532,6 +532,127 @@ async def test_check_keepalives_abort_terminates_starting_instances(
     assert terminated == {"instance-1", "instance-2"}
 
 
+@pytest.mark.asyncio
+async def test_check_keepalives_replaces_a_wedged_starting_instance_without_aborting(
+    orchestrator: Any,
+) -> None:
+    """An instance stuck in 'starting' past the startup timeout is replaced, not blamed.
+
+    It never booted, so it never ran the startup script; its silence says nothing about
+    the script, and must not abort the job even when it is the only instance.
+    """
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="starting")]
+    )
+    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
+        "instance-1", "us-central1-a"
+    )
+    orchestrator.terminate_all_instances.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+    assert orchestrator._running is True
+    assert "instance-1" in orchestrator._deleted_instances
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_leaves_a_young_starting_instance_alone(
+    orchestrator: Any,
+) -> None:
+    """An instance that has been starting for less than the startup timeout is left alone."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="starting")]
+    )
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 100}
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_not_awaited()
+    assert orchestrator._running is True
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_wedged_instance_does_not_hold_off_an_abort(
+    orchestrator: Any,
+) -> None:
+    """Booted instances that all failed still abort the job when another one is wedged.
+
+    The wedged instance is replaced; it is not an instance "still within its startup
+    window" that the abort decision should wait for.
+    """
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[
+            _make_instance("instance-1", state="running"),
+            _make_instance("instance-2", state="starting"),
+        ]
+    )
+    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._keepalive_first_seen = {
+        "instance-1": time.time() - 700,
+        "instance-2": time.time() - 700,
+    }
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
+        "instance-2", "us-central1-a"
+    )
+    orchestrator.terminate_all_instances.assert_awaited_once()
+    assert orchestrator.keepalive_abort_reason is not None
+    assert "1 instance(s)" in orchestrator.keepalive_abort_reason
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_running_instance_waits_while_another_is_young(
+    orchestrator: Any,
+) -> None:
+    """A wedged instance is replaced while a young booted one is still given its window."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[
+            _make_instance("instance-1", state="running"),
+            _make_instance("instance-2", state="starting"),
+            _make_instance("instance-3", state="running"),
+        ]
+    )
+    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._keepalive_first_seen = {
+        "instance-1": time.time() - 700,
+        "instance-2": time.time() - 700,
+        "instance-3": time.time() - 100,
+    }
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
+        "instance-2", "us-central1-a"
+    )
+    orchestrator.terminate_all_instances.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+
+
 def _instance_table(orchestrator, instances) -> list[str]:
     """Render the instance table and return its lines.
 
