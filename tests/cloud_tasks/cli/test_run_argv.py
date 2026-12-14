@@ -21,6 +21,7 @@ from cloud_tasks.cli import (
 from cloud_tasks.common.config import Config, GCPConfig, RunConfig
 from cloud_tasks.common.task_db import TaskDatabase
 from cloud_tasks.common.time_utils import utc_now
+from cloud_tasks.instance_manager.instance_manager import NoInstanceTypeError
 
 
 def test_build_parser_returns_parser() -> None:
@@ -1383,8 +1384,6 @@ def test_run_argv_run_reports_no_instance_type_without_a_traceback(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A configuration that selects no instance type is one clear error, not two tracebacks."""
-    from cloud_tasks.instance_manager.instance_manager import NoInstanceTypeError
-
     config_path = tmp_path / "config.yaml"
     config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
     task_file = tmp_path / "tasks.json"

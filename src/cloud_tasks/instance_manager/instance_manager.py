@@ -34,12 +34,15 @@ class ConstraintCheck(NamedTuple):
     prefer_larger: bool | None
 
 
+#: How many instance type names a message lists before summarizing the rest as a count
+_MAX_INSTANCE_TYPES_NAMED = 5
+
+
 class NoInstanceTypeError(ValueError):
     """No instance type can be used for the job as it is configured.
 
     This is a problem with the configuration, not a fault in the program, so it is
-    reported as a message, not a traceback. It subclasses ValueError, which is what was
-    raised for it before.
+    reported as a message, not a traceback.
     """
 
 
@@ -690,9 +693,12 @@ class InstanceManager(ABC):
             what they were priced for.
         """
         names = sorted(instance_types)
-        shown = ", ".join(names[:5]) + (f", and {len(names) - 5} more" if len(names) > 5 else "")
+        shown = ", ".join(names[:_MAX_INSTANCE_TYPES_NAMED])
+        if len(names) > _MAX_INSTANCE_TYPES_NAMED:
+            shown += f", and {len(names) - _MAX_INSTANCE_TYPES_NAMED} more"
         pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
-        boot_disk_types = constraints.get("boot_disk_types")
+        # GCP takes a list of boot disk types, AWS a single one
+        boot_disk_types = constraints.get("boot_disk_types") or constraints.get("boot_disk_type")
         if isinstance(boot_disk_types, str):
             boot_disk_types = [boot_disk_types]
         disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
