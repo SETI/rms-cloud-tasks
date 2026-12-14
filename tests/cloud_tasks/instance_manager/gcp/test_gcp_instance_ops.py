@@ -173,7 +173,10 @@ async def test_start_instance_spot(
 
                 # Check that spot scheduling was used
                 instance_config = call_args[1]["instance_resource"]
-                assert instance_config.scheduling.preemptible is True
+                # A Spot VM, not a legacy preemptible VM, which GCP stops after 24 hours
+                assert instance_config.scheduling.provisioning_model == "SPOT"
+                assert instance_config.scheduling.instance_termination_action == "STOP"
+                assert not instance_config.scheduling.preemptible
                 assert instance_config.scheduling.automatic_restart is False
                 assert instance_config.scheduling.on_host_maintenance == "TERMINATE"
 
