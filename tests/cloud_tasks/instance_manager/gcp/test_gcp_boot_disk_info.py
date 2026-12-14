@@ -239,7 +239,17 @@ def test_get_boot_disk_info_propagates_a_disks_client_error(
     assert "compute API is unwell" in str(exc_info.value)
 
 
-@pytest.mark.parametrize("source", ["", None, "not-a-disk-url"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "",
+        None,
+        "not-a-disk-url",
+        "https://www.googleapis.com/compute/v1/projects/p/zones//disks/boot",
+        "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/images/boot",
+        "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/disks/",
+    ],
+)
 def test_get_boot_disk_info_reports_a_boot_disk_with_no_source_as_unknown(
     gcp_instance_manager_n1_n2: GCPComputeInstanceManager, source: str | None
 ) -> None:

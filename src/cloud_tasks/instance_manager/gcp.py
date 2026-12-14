@@ -1968,7 +1968,13 @@ class GCPComputeInstanceManager(InstanceManager):
         # We need to parse it to get the disk name and zone.
         # Example: https://www.googleapis.com/compute/v1/projects/your-project/zones/your-zone/disks/your-disk-name
         disk_url_parts = (boot_disk.source or "").split("/")
-        if len(disk_url_parts) < 4 or disk_url_parts[-4] != "zones" or not disk_url_parts[-1]:
+        if (
+            len(disk_url_parts) < 4
+            or disk_url_parts[-4] != "zones"
+            or not disk_url_parts[-3]
+            or disk_url_parts[-2] != "disks"
+            or not disk_url_parts[-1]
+        ):
             # An insert that failed before its disk was made can leave no usable
             # source; there is then no disk to ask about.
             self._logger.warning(
