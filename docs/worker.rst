@@ -321,7 +321,8 @@ When a termination notice arrives (GCP gives about 30 seconds of warning, AWS ab
 minutes), the worker:
 
 - logs a warning and sends a ``spot_termination`` event (see :ref:`worker_logging_events`);
-- sets ``worker_data.received_termination_notice`` for every task process; and
+- sets :attr:`~cloud_tasks.worker.WorkerData.received_termination_notice` for every task
+  process; and
 - stops starting new tasks.
 
 Tasks that are still running when the instance goes are not acknowledged, so their queue
@@ -341,7 +342,7 @@ notice, which is unpredictable.
 It is recommended that a task check for impending termination before starting to commit
 results to storage, as the writing and copying process may be interrupted by the
 destruction of the instance, resulting in a partial write. This can be done by checking
-the ``worker_data.received_termination_notice`` property. However, note that providers do not
+the :attr:`~cloud_tasks.worker.WorkerData.received_termination_notice` property. However, note that providers do not
 guarantee a particular instance lifetime after the termination notice is sent, so a worker
 must still be able to tolerate an unexpected shutdown at any point in its execution.
 

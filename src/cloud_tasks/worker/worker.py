@@ -1025,8 +1025,16 @@ class Worker:
             )
             if token_response.status_code == 200:
                 return {"X-aws-ec2-metadata-token": token_response.text}
+            logger.debug(
+                f"The metadata server refused a session token (HTTP "
+                f"{token_response.status_code}); falling back to IMDSv1"
+            )
         except Exception:
-            pass  # Fall back to IMDSv1
+            # An instance that requires IMDSv2 will then answer 401, so say why
+            logger.debug(
+                "Could not get a metadata session token; falling back to IMDSv1",
+                exc_info=True,
+            )
         return {}
 
     def _get_instance_identity(self) -> str:
