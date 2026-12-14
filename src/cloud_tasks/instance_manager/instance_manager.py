@@ -318,6 +318,38 @@ class InstanceManager(ABC):
             return float("inf")
         return float(price_info["total_price"]) / num_tasks
 
+    def _describe_unpriced_instance_types(
+        self, instance_types: dict[str, dict[str, Any]], constraints: dict[str, Any]
+    ) -> str:
+        """Say that instance types met the requirements but none of them could be priced.
+
+        Parameters:
+            instance_types: The instance types that met the requirements
+            constraints: The constraints, for the pricing model and boot disk types asked for
+
+        Returns:
+            str: A message naming how many instance types there were, a few of them, and
+            what they were priced for.
+        """
+        names = sorted(instance_types)
+        shown = ", ".join(names[:_MAX_INSTANCE_TYPES_NAMED])
+        if len(names) > _MAX_INSTANCE_TYPES_NAMED:
+            shown += f", and {len(names) - _MAX_INSTANCE_TYPES_NAMED} more"
+        pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
+        # GCP takes a list of boot disk types, AWS a single one
+        boot_disk_types = constraints.get("boot_disk_types") or constraints.get("boot_disk_type")
+        if isinstance(boot_disk_types, str):
+            boot_disk_types = [boot_disk_types]
+        disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
+        region = getattr(self, "_region", None) or self.config.region
+        return (
+            f"{len(names)} instance type(s) meet the requirements ({shown}), but no "
+            f"{pricing_model} price was found for any of them in region {region}"
+            f"{disks}, so none can be chosen. The provider may not offer them on these "
+            "terms there; try other instance types or boot disk types, or run with -vv to "
+            "see which prices were missing"
+        )
+
     def _check_instance_constraints(
         self, instance_info: dict[str, Any], constraints: dict[str, Any] | None = None
     ) -> list[ConstraintCheck]:
@@ -678,38 +710,6 @@ class InstanceManager(ABC):
             count = admitted(group, targets)
             lines.append(f"{' and '.join(parts)}, and {count} instance type(s) would match")
         return lines
-
-    def _describe_unpriced_instance_types(
-        self, instance_types: dict[str, dict[str, Any]], constraints: dict[str, Any]
-    ) -> str:
-        """Say that instance types met the requirements but none of them could be priced.
-
-        Parameters:
-            instance_types: The instance types that met the requirements
-            constraints: The constraints, for the pricing model and boot disk types asked for
-
-        Returns:
-            str: A message naming how many instance types there were, a few of them, and
-            what they were priced for.
-        """
-        names = sorted(instance_types)
-        shown = ", ".join(names[:_MAX_INSTANCE_TYPES_NAMED])
-        if len(names) > _MAX_INSTANCE_TYPES_NAMED:
-            shown += f", and {len(names) - _MAX_INSTANCE_TYPES_NAMED} more"
-        pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
-        # GCP takes a list of boot disk types, AWS a single one
-        boot_disk_types = constraints.get("boot_disk_types") or constraints.get("boot_disk_type")
-        if isinstance(boot_disk_types, str):
-            boot_disk_types = [boot_disk_types]
-        disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
-        region = getattr(self, "_region", None) or self.config.region
-        return (
-            f"{len(names)} instance type(s) meet the requirements ({shown}), but no "
-            f"{pricing_model} price was found for any of them in region {region}"
-            f"{disks}, so none can be chosen. The provider may not offer them on these "
-            "terms there; try other instance types or boot disk types, or run with -vv to "
-            "see which prices were missing"
-        )
 
     async def _report_no_instance_types(self, constraints: dict[str, Any] | None) -> None:
         """Log why the constraints left no instance type to start.
