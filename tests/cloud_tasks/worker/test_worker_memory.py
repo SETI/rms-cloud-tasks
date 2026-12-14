@@ -338,18 +338,36 @@ def test_max_memory_accepts_small_positive_value(
 _ALLOCATE_200_MB = "block = b'x' * (200 * 1024 * 1024)\n"
 
 
+def _reap(process: Any) -> None:
+    """Kill a test's child process if it is still running, reap it and close it.
+
+    A child left running would otherwise hold up interpreter shutdown, since
+    multiprocessing joins its non-daemon children at exit with no timeout.
+
+    Parameters:
+        process: The multiprocessing process to clean up.
+    """
+    if process.is_alive():
+        process.kill()
+    process.join(timeout=10)
+    process.close()
+
+
 @pytest.mark.skipif(not hasattr(os, "wait4"), reason="peak memory needs os.wait4")
 def test_task_process_reports_its_own_peak_memory() -> None:
     """A task process that finishes reports the memory it used, not the worker's."""
     p = worker_module._TASK_PROCESS_CLASS(target=exec, args=(_ALLOCATE_200_MB,))
     p.start()
-    p.join(timeout=60)
+    try:
+        p.join(timeout=60)
 
-    assert p.exitcode == 0
-    peak = worker_module._peak_memory_gb(p)
-    assert peak is not None
-    # 200 MB of data plus the interpreter, but not gigabytes
-    assert 200 / 1024 <= peak < 1.0
+        assert p.exitcode == 0
+        peak = worker_module._peak_memory_gb(p)
+        assert peak is not None
+        # 200 MB of data plus the interpreter, but not gigabytes
+        assert 200 / 1024 <= peak < 1.0
+    finally:
+        _reap(p)
 
 
 @pytest.mark.skipif(not hasattr(os, "wait4"), reason="peak memory needs os.wait4")
@@ -362,12 +380,15 @@ def test_task_process_killed_for_memory_still_reports_its_peak() -> None:
     code = _ALLOCATE_200_MB + "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
     p = worker_module._TASK_PROCESS_CLASS(target=exec, args=(code,))
     p.start()
-    p.join(timeout=60)
+    try:
+        p.join(timeout=60)
 
-    assert p.exitcode == -signal.SIGKILL
-    peak = worker_module._peak_memory_gb(p)
-    assert peak is not None
-    assert peak >= 200 / 1024
+        assert p.exitcode == -signal.SIGKILL
+        peak = worker_module._peak_memory_gb(p)
+        assert peak is not None
+        assert peak >= 200 / 1024
+    finally:
+        _reap(p)
 
 
 def test_peak_memory_is_unknown_before_the_process_is_reaped() -> None:

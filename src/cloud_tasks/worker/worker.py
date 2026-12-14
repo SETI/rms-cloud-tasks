@@ -1742,12 +1742,22 @@ class Worker:
                     # The retry flag must match what happens to the message below, or
                     # the task database marks the task terminally timed out while the
                     # message goes back on the queue for another attempt
-                    await self._log_task_timed_out(
-                        task["task_id"],
-                        retry=self._data.retry_on_timeout,
-                        runtime=runtime,
-                        peak_memory_gb=_peak_memory_gb(p),
-                    )
+                    try:
+                        await self._log_task_timed_out(
+                            task["task_id"],
+                            retry=self._data.retry_on_timeout,
+                            runtime=runtime,
+                            peak_memory_gb=_peak_memory_gb(p),
+                        )
+                    except Exception as e:
+                        # The process is already gone. A failure to report it must not
+                        # skip the retry or acknowledgement below, or stop this monitor
+                        # for every later task; the result handler would then see the
+                        # killed process as one that exited by itself.
+                        logger.error(
+                            f"Error logging the timeout of task {task['task_id']}: {e}",
+                            exc_info=True,
+                        )
 
                     # Mark task as failed in the queue
                     try:

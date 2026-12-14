@@ -1403,3 +1403,48 @@ async def test_wait_for_shutdown_waiting_branch(caplog, mock_task_factory_empty)
         "Local task source is empty; waiting for 1 processes to complete" in r.message
         for r in caplog.records
     )
+
+
+@pytest.mark.asyncio
+async def test_monitor_process_runtimes_survives_a_failed_timeout_event(mock_worker_function):
+    """A timeout event that can't be sent still leaves the task retried and the monitor running.
+
+    The event is sent after the process is killed, so that its peak memory is known. A
+    delivery failure there must not skip the retry, or leave the dead process to be
+    reported later as one that exited by itself.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        with (
+            patch("asyncio.sleep") as mock_sleep,
+            patch("cloud_tasks.worker.worker.logger") as mock_logger,
+        ):
+            mock_sleep.side_effect = [None, Exception("Test complete")]
+
+            worker = Worker(mock_worker_function)
+            worker._running = True
+            worker._data.max_runtime = 0.2
+            worker._data.retry_on_timeout = True
+            mock_process = MagicMock()
+            mock_process.pid = 123
+            mock_process.is_alive.return_value = False
+            worker._processes = {
+                123: {
+                    "worker_id": 123,
+                    "process": mock_process,
+                    "start_time": time.time() - 0.2,
+                    "task": {"task_id": "task-1", "ack_id": "ack1"},
+                }
+            }
+            mock_queue = AsyncMock()
+            worker._task_queue = mock_queue
+            worker._log_task_timed_out = AsyncMock(side_effect=RuntimeError("queue is down"))
+
+            with pytest.raises(Exception, match="Test complete"):
+                await worker._monitor_process_runtimes()
+
+            mock_queue.retry_task.assert_called_once_with("ack1")
+            assert len(worker._processes) == 0
+            errors = [str(c) for c in mock_logger.error.call_args_list]
+            assert any(
+                "Error logging the timeout of task task-1: queue is down" in c for c in errors
+            )
