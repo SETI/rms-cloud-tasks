@@ -1708,7 +1708,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                     )
                     return instance_id
                 except Exception as e:
-                    self._logger.error(f"Failed to start instance: {e}", exc_info=True)
+                    # Usually a zone with no capacity, which the instance manager has
+                    # already reported; the traceback is for debugging only
+                    self._logger.error(f"Failed to start instance: {e}")
+                    self._logger.debug("Traceback:", exc_info=True)
                     return None
 
         # Create tasks for all instance creations

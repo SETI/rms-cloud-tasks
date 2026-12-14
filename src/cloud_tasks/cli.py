@@ -25,6 +25,7 @@ from .common.logging_config import configure_logging
 from .common.task_db import TaskDatabase
 from .common.time_utils import parse_utc, utc_now
 from .instance_manager import create_instance_manager
+from .instance_manager.instance_manager import NoInstanceTypeError
 from .instance_manager.orchestrator import InstanceOrchestrator
 from .queue_manager import QueueManager, create_queue
 
@@ -1354,6 +1355,9 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
                     # because no worker ever sent a keep-alive event
                     logger.error(f"Aborting job: {orchestrator.keepalive_abort_reason}")
                     stop_signal.set()
+            except NoInstanceTypeError:
+                # A configuration problem, already explained; reported once, below
+                raise
             except Exception as e:
                 logger.error(f"Error in orchestrator: {e}", exc_info=True)
                 raise
@@ -1501,6 +1505,11 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
             # Print final report
             print_final_report(task_db)
 
+    except NoInstanceTypeError as e:
+        # The configuration selects no instance type it can use. The reasons have been
+        # logged already, and a traceback would only bury them.
+        logger.fatal(f"Cannot run the job: {e}")
+        sys.exit(1)
     except Exception as e:
         logger.fatal(f"Error running job: {e}", exc_info=True)
         logger.info(f"Fatal error: {e}")

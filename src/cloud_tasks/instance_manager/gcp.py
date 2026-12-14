@@ -21,7 +21,7 @@ from google.cloud import billing, compute_v1  # type: ignore[import-not-found, i
 
 from ..common.config import GCPConfig
 from ..common.gcp_credentials import load_runner_credentials
-from .instance_manager import InstanceManager
+from .instance_manager import InstanceManager, NoInstanceTypeError
 
 shortuuid.set_alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
 
@@ -1475,7 +1475,7 @@ class GCPComputeInstanceManager(InstanceManager):
 
         if not avail_instance_types:
             await self._report_no_instance_types(constraints)
-            raise ValueError("No instance type meets requirements")
+            raise NoInstanceTypeError("No instance type meets requirements")
 
         use_spot = constraints.get("use_spot")
         if use_spot is None:
@@ -1519,7 +1519,9 @@ class GCPComputeInstanceManager(InstanceManager):
                     zone_pricing_data[(machine_type, zone, boot_disk_type)] = price_info
 
         if len(zone_pricing_data) == 0:
-            raise ValueError("No pricing data found for any instance types")
+            raise NoInstanceTypeError(
+                self._describe_unpriced_instance_types(avail_instance_types, constraints)
+            )
 
         # Select instance with the lowest price
         priced_instances = [
@@ -1766,10 +1768,12 @@ class GCPComputeInstanceManager(InstanceManager):
             if len(candidate_zones) == 1
             else f"any of {', '.join(candidate_zones)}"
         )
+        # Running out of capacity is routine, and the provider's message says what
+        # happened; the traceback is only worth reading when it is a fault of ours
         self._logger.error(
-            f"Failed to create {pricing_model} instance ({instance_type}) in {where}: {last_error}",
-            exc_info=last_error,
+            f"Failed to create {pricing_model} instance ({instance_type}) in {where}: {last_error}"
         )
+        self._logger.debug("Traceback of the last failure:", exc_info=last_error)
         raise last_error
 
     async def restart_instance(self, instance_id: str, zone: str | None = None) -> None:

@@ -1377,3 +1377,53 @@ def test_read_reply_accepts_a_piped_answer() -> None:
     """
     with patch("sys.stdin.isatty", return_value=False), patch("builtins.input", return_value="yes"):
         assert _read_reply("confirm: ") == "yes"
+
+
+def test_run_argv_run_reports_no_instance_type_without_a_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A configuration that selects no instance type is one clear error, not two tracebacks."""
+    from cloud_tasks.instance_manager.instance_manager import NoInstanceTypeError
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    task_file = tmp_path / "tasks.json"
+    task_file.write_text('[{"task_id": "t1", "data": {}}]')
+    orchestrator = MagicMock()
+    orchestrator.start = AsyncMock(
+        side_effect=NoInstanceTypeError("No instance type meets requirements")
+    )
+    orchestrator.is_running = False
+    orchestrator.keepalive_abort_reason = None
+    event_monitor = MagicMock()
+    event_monitor.start = AsyncMock()
+
+    with (
+        patch(
+            "cloud_tasks.cli.load_queue_common",
+            new_callable=AsyncMock,
+            return_value=(MagicMock(), AsyncMock(), AsyncMock(), 1),
+        ),
+        patch("cloud_tasks.cli.InstanceOrchestrator", return_value=orchestrator),
+        patch("cloud_tasks.cli.EventMonitor", return_value=event_monitor),
+        patch("cloud_tasks.cli.run_event_monitoring_loop", new_callable=AsyncMock),
+        caplog.at_level(logging.INFO),
+    ):
+        code = run_argv(
+            [
+                "run",
+                "--config",
+                str(config_path),
+                "--provider",
+                "gcp",
+                "--task-file",
+                str(task_file),
+            ]
+        )
+
+    assert code == 1
+    fatal = [r for r in caplog.records if r.getMessage().startswith("Cannot run the job:")]
+    assert len(fatal) == 1
+    assert fatal[0].getMessage() == "Cannot run the job: No instance type meets requirements"
+    assert fatal[0].exc_info is None
+    assert not [r for r in caplog.records if r.exc_info is not None]

@@ -34,6 +34,15 @@ class ConstraintCheck(NamedTuple):
     prefer_larger: bool | None
 
 
+class NoInstanceTypeError(ValueError):
+    """No instance type can be used for the job as it is configured.
+
+    This is a problem with the configuration, not a fault in the program, so it is
+    reported as a message, not a traceback. It subclasses ValueError, which is what was
+    raised for it before.
+    """
+
+
 # Type aliases for get_instance_pricing return structure (instance_type -> region -> zone -> pricing_info)
 # PricingInfo may contain mixed metadata (prices, strings, etc.) so values are Any.
 PricingInfo = dict[str, Any]
@@ -666,6 +675,35 @@ class InstanceManager(ABC):
             count = admitted(group, targets)
             lines.append(f"{' and '.join(parts)}, and {count} instance type(s) would match")
         return lines
+
+    def _describe_unpriced_instance_types(
+        self, instance_types: dict[str, dict[str, Any]], constraints: dict[str, Any]
+    ) -> str:
+        """Say that instance types met the requirements but none of them could be priced.
+
+        Parameters:
+            instance_types: The instance types that met the requirements
+            constraints: The constraints, for the pricing model and boot disk types asked for
+
+        Returns:
+            str: A message naming how many instance types there were, a few of them, and
+            what they were priced for.
+        """
+        names = sorted(instance_types)
+        shown = ", ".join(names[:5]) + (f", and {len(names) - 5} more" if len(names) > 5 else "")
+        pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
+        boot_disk_types = constraints.get("boot_disk_types")
+        if isinstance(boot_disk_types, str):
+            boot_disk_types = [boot_disk_types]
+        disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
+        region = getattr(self, "_region", None) or self.config.region
+        return (
+            f"{len(names)} instance type(s) meet the requirements ({shown}), but no "
+            f"{pricing_model} price was found for any of them in region {region}"
+            f"{disks}, so none can be chosen. The provider may not offer them on these "
+            "terms there; try other instance types or boot disk types, or run with -vv to "
+            "see which prices were missing"
+        )
 
     async def _report_no_instance_types(self, constraints: dict[str, Any] | None) -> None:
         """Log why the constraints left no instance type to start.

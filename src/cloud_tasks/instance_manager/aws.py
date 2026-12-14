@@ -14,7 +14,7 @@ import boto3  # type: ignore[import-not-found, import-untyped]
 from botocore.exceptions import ClientError  # type: ignore[import-not-found, import-untyped]
 
 from ..common.config import AWSConfig
-from .instance_manager import InstanceManager
+from .instance_manager import InstanceManager, NoInstanceTypeError
 
 # Notes:
 # - AWS EC2 instances are per-region, not per-zone
@@ -1056,7 +1056,7 @@ class AWSEC2InstanceManager(InstanceManager):
 
         if not avail_instance_types:
             await self._report_no_instance_types(constraints)
-            raise ValueError("No instance type meets requirements")
+            raise NoInstanceTypeError("No instance type meets requirements")
 
         pricing_data = await self.get_instance_pricing(
             avail_instance_types,
@@ -1079,7 +1079,9 @@ class AWSEC2InstanceManager(InstanceManager):
                     zone_pricing_data[(machine_type, zone, boot_disk_type)] = price_info
 
         if len(zone_pricing_data) == 0:
-            raise ValueError("No pricing data found for any instance types")
+            raise NoInstanceTypeError(
+                self._describe_unpriced_instance_types(avail_instance_types, constraints)
+            )
 
         # Select instance with the lowest price
         priced_instances = [
