@@ -4,6 +4,7 @@ Custom logging configuration with proper microsecond support.
 
 import datetime
 import logging
+import os
 import textwrap
 
 try:
@@ -59,6 +60,40 @@ class MicrosecondFormatter(logging.Formatter):
         return s
 
 
+#: Format of every log line, on the console and in a log file.
+LOG_FORMAT = "%(asctime)s %(levelname)s - %(message)s"
+#: Timestamp format; MicrosecondFormatter shortens ".%f" to milliseconds.
+LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
+
+# Names of the handlers this module installs on the root logger, so that they can be
+# found again to change their levels or replace them.
+_CONSOLE_HANDLER_NAME = "rms_cloud_tasks_console"
+_FILE_HANDLER_NAME = "rms_cloud_tasks_file"
+
+
+def _find_handler(name: str) -> logging.Handler | None:
+    """Return the root logger's handler with the given name, or None."""
+    for handler in logging.getLogger().handlers:
+        if handler.get_name() == name:
+            return handler
+    return None
+
+
+def _update_root_level() -> None:
+    """Set the root logger to the most verbose level any of our handlers wants.
+
+    Each handler filters to its own level, but a record the root logger drops never
+    reaches any handler, so the root must pass everything the most verbose one needs.
+    """
+    levels = [
+        handler.level
+        for name in (_CONSOLE_HANDLER_NAME, _FILE_HANDLER_NAME)
+        if (handler := _find_handler(name)) is not None and handler.level != logging.NOTSET
+    ]
+    if levels:
+        logging.getLogger().setLevel(min(levels))
+
+
 def configure_logging(
     level: int = logging.INFO,
     libraries_level: int = logging.CRITICAL,
@@ -66,8 +101,11 @@ def configure_logging(
     """
     Configure logging with proper microsecond support.
 
+    Logging goes to the console. Use add_log_file() to also write it to a file, and
+    set_console_log_level() to change what the console shows.
+
     Parameters:
-        level: Logging level to use (default: INFO).
+        level: Logging level for the console (default: INFO).
         libraries_level: Logging level for libraries (default: CRITICAL).
 
     Returns:
@@ -93,11 +131,7 @@ def configure_logging(
     logging.getLogger("azure").setLevel(libraries_level)
     logging.getLogger("azure.servicebus").setLevel(libraries_level)
 
-    formatter = MicrosecondFormatter(
-        # fmt="%(asctime)s - %(name)s - %(levelname)s - %(message)s", datefmt="%Y-%m-%d %H:%M:%S.%f"
-        fmt="%(asctime)s %(levelname)s - %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S.%f",
-    )
+    formatter = MicrosecondFormatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
 
     # Configure the root logger
     root_logger = logging.getLogger()
@@ -106,13 +140,63 @@ def configure_logging(
     # Clear existing handlers to avoid duplicates if called multiple times
     for handler in root_logger.handlers[:]:
         root_logger.removeHandler(handler)
+        if handler.get_name() == _FILE_HANDLER_NAME:
+            handler.close()
 
     # Add a console handler with the custom formatter
     console_handler = logging.StreamHandler()
+    console_handler.set_name(_CONSOLE_HANDLER_NAME)
     console_handler.setFormatter(formatter)
+    console_handler.setLevel(level)
     root_logger.addHandler(console_handler)
 
     return root_logger
+
+
+def set_console_log_level(level: int) -> None:
+    """Change the level of the console output, leaving any log file's level alone.
+
+    Parameters:
+        level: The new console logging level.
+    """
+    handler = _find_handler(_CONSOLE_HANDLER_NAME)
+    if handler is None:
+        logging.getLogger().setLevel(level)
+        return
+    handler.setLevel(level)
+    _update_root_level()
+
+
+def add_log_file(path: str | os.PathLike[str], level: int = logging.DEBUG) -> logging.Handler:
+    """Also write log output to a file, at its own level.
+
+    The file is appended to, so a resumed run adds to the log of the run it resumes.
+    Calling this again replaces the previous log file.
+
+    Parameters:
+        path: The file to write to. Its directory must already exist.
+        level: The logging level for the file (default: DEBUG), independent of the
+            console's level.
+
+    Returns:
+        The file handler that was added.
+
+    Raises:
+        OSError: If the file cannot be opened for appending.
+    """
+    root_logger = logging.getLogger()
+    old_handler = _find_handler(_FILE_HANDLER_NAME)
+    if old_handler is not None:
+        root_logger.removeHandler(old_handler)
+        old_handler.close()
+
+    file_handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    file_handler.set_name(_FILE_HANDLER_NAME)
+    file_handler.setFormatter(MicrosecondFormatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+    file_handler.setLevel(level)
+    root_logger.addHandler(file_handler)
+    _update_root_level()
+    return file_handler
 
 
 #: Width to wrap logged prose to. Log lines already carry a timestamp and a level, so this

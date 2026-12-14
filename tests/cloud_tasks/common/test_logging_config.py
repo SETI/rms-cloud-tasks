@@ -6,13 +6,16 @@ import io
 import logging
 import re
 from collections.abc import Generator
+from pathlib import Path
 from typing import TypedDict
 
 import pytest
 
 from cloud_tasks.common.logging_config import (
     MicrosecondFormatter,
+    add_log_file,
     configure_logging,
+    set_console_log_level,
     wrap_log_text,
 )
 
@@ -221,3 +224,122 @@ def test_wrap_log_text_leaves_laid_out_lines_alone() -> None:
 def test_wrap_log_text_keeps_blank_paragraphs() -> None:
     """An empty paragraph stays a line, so deliberate spacing survives."""
     assert wrap_log_text("one\n\ntwo", width=40) == ["one", "", "two"]
+
+
+def _console_handler() -> logging.Handler:
+    """Return the console handler configure_logging installed."""
+    (handler,) = [
+        h for h in logging.getLogger().handlers if h.get_name() == "rms_cloud_tasks_console"
+    ]
+    return handler
+
+
+def test_log_file_and_console_have_separate_levels(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """The log file gets DEBUG records the WARNING-level console does not show."""
+    configure_logging(level=logging.WARNING)
+    console_stream = io.StringIO()
+    console = _console_handler()
+    assert isinstance(console, logging.StreamHandler)
+    console.setStream(console_stream)
+    log_path = tmp_path / "run.log"
+
+    handler = add_log_file(log_path, logging.DEBUG)
+    test_logger = logging.getLogger("test_log_file")
+    test_logger.debug("debug detail")
+    test_logger.warning("a warning")
+    handler.flush()
+
+    file_text = log_path.read_text(encoding="utf-8")
+    assert re.search(r"\d{2}:\d{2}:\d{2}\.\d{3} DEBUG - debug detail\n", file_text)
+    assert "WARNING - a warning" in file_text
+    assert "debug detail" not in console_stream.getvalue()
+    assert "a warning" in console_stream.getvalue()
+
+
+def test_log_file_can_be_less_verbose_than_the_console(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """A file at ERROR keeps out the INFO records the console shows."""
+    configure_logging(level=logging.INFO)
+    console_stream = io.StringIO()
+    console = _console_handler()
+    assert isinstance(console, logging.StreamHandler)
+    console.setStream(console_stream)
+    log_path = tmp_path / "errors.log"
+
+    handler = add_log_file(log_path, logging.ERROR)
+    test_logger = logging.getLogger("test_log_file")
+    test_logger.info("progress")
+    test_logger.error("failure")
+    handler.flush()
+
+    file_text = log_path.read_text(encoding="utf-8")
+    assert "progress" not in file_text
+    assert "ERROR - failure" in file_text
+    assert "progress" in console_stream.getvalue()
+
+
+def test_log_file_appends_and_replaces_the_previous_file(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """An existing log file is appended to, and a second call switches files."""
+    configure_logging(level=logging.WARNING)
+    first = tmp_path / "first.log"
+    first.write_text("earlier run\n", encoding="utf-8")
+    second = tmp_path / "second.log"
+    test_logger = logging.getLogger("test_log_file")
+
+    add_log_file(first, logging.INFO)
+    test_logger.info("to first")
+    add_log_file(second, logging.INFO)
+    test_logger.info("to second")
+    for handler in logging.getLogger().handlers:
+        handler.flush()
+
+    first_text = first.read_text(encoding="utf-8")
+    assert first_text.startswith("earlier run\n")
+    assert "to first" in first_text
+    assert "to second" not in first_text
+    assert "to second" in second.read_text(encoding="utf-8")
+    file_handlers = [h for h in logging.getLogger().handlers if isinstance(h, logging.FileHandler)]
+    assert len(file_handlers) == 1
+
+
+def test_set_console_log_level_keeps_the_file_level(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """Raising the console level later does not stop DEBUG reaching the file."""
+    configure_logging(level=logging.DEBUG)
+    handler = add_log_file(tmp_path / "run.log", logging.DEBUG)
+
+    set_console_log_level(logging.WARNING)
+
+    assert _console_handler().level == logging.WARNING
+    assert handler.level == logging.DEBUG
+    assert logging.getLogger().level == logging.DEBUG
+
+
+def test_set_console_log_level_without_a_file_sets_the_root_level(
+    preserve_logging_state: None,
+) -> None:
+    """With only the console, the root logger follows the console level."""
+    configure_logging(level=logging.WARNING)
+
+    set_console_log_level(logging.INFO)
+
+    assert logging.getLogger().level == logging.INFO
+    assert _console_handler().level == logging.INFO
+
+
+def test_set_console_log_level_without_our_console_handler(
+    preserve_logging_state: None,
+) -> None:
+    """If configure_logging's handler was replaced, the root level is set directly."""
+    root = configure_logging(level=logging.WARNING)
+    root.handlers = [logging.StreamHandler(io.StringIO())]
+
+    set_console_log_level(logging.DEBUG)
+
+    assert root.level == logging.DEBUG

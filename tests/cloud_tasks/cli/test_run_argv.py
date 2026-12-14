@@ -1377,3 +1377,69 @@ def test_read_reply_accepts_a_piped_answer() -> None:
     """
     with patch("sys.stdin.isatty", return_value=False), patch("builtins.input", return_value="yes"):
         assert _read_reply("confirm: ") == "yes"
+
+
+def test_run_argv_log_file_records_at_its_own_level(tmp_path: Path) -> None:
+    """--log-file writes the run's log at --log-file-level while the console stays quiet."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    log_path = tmp_path / "cli.log"
+    root = logging.getLogger()
+    saved_level, saved_handlers = root.level, list(root.handlers)
+    try:
+        with patch("cloud_tasks.cli.create_queue", side_effect=RuntimeError("no queue")):
+            code = run_argv(
+                [
+                    "show_queue",
+                    "--config",
+                    str(config_path),
+                    "--provider",
+                    "gcp",
+                    "--log-file",
+                    str(log_path),
+                    "--log-file-level",
+                    "info",
+                ]
+            )
+        by_name = {h.get_name(): h for h in root.handlers}
+        file_handler = by_name["rms_cloud_tasks_file"]
+        file_handler.flush()
+        file_level = file_handler.level
+        console_level = by_name["rms_cloud_tasks_console"].level
+    finally:
+        for handler in list(root.handlers):
+            if handler not in saved_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        root.setLevel(saved_level)
+
+    assert code == 1
+    assert file_level == logging.INFO
+    assert console_level == logging.WARNING
+    assert f"INFO - Loading configuration from {config_path}" in log_path.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_run_argv_log_file_that_cannot_be_opened_exits_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A log file in a directory that does not exist is reported, not a traceback."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    bad_path = tmp_path / "missing-dir" / "cli.log"
+
+    code = run_argv(
+        [
+            "show_queue",
+            "--config",
+            str(config_path),
+            "--provider",
+            "gcp",
+            "--log-file",
+            str(bad_path),
+        ]
+    )
+
+    assert code == 1
+    assert f"Cannot open log file {bad_path}" in capsys.readouterr().out
