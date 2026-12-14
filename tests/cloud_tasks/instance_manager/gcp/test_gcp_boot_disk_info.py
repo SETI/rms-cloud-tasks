@@ -237,3 +237,27 @@ def test_get_boot_disk_info_propagates_a_disks_client_error(
         manager._get_boot_disk_info(mock_instance)
 
     assert "compute API is unwell" in str(exc_info.value)
+
+
+@pytest.mark.parametrize("source", ["", None, "not-a-disk-url"])
+def test_get_boot_disk_info_reports_a_boot_disk_with_no_source_as_unknown(
+    gcp_instance_manager_n1_n2: GCPComputeInstanceManager, source: str | None
+) -> None:
+    """A boot disk with no usable source URL is reported as unknown, not looked up.
+
+    An insert that fails before its disk is created can leave the attached disk
+    without a source, and there is then no disk to ask the API about.
+
+    Parameters:
+        gcp_instance_manager_n1_n2: GCPComputeInstanceManager fixture.
+        source: The attached disk's source field.
+    """
+    boot_disk = MagicMock()
+    boot_disk.boot = True
+    boot_disk.source = source
+    manager, mock_instance = setup_mocked_instance_manager(
+        gcp_instance_manager_n1_n2, disks=[boot_disk]
+    )
+
+    assert manager._get_boot_disk_info(mock_instance) == (None, None, None, None)
+    manager._disks_client.get.assert_not_called()

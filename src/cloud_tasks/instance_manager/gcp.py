@@ -1967,7 +1967,15 @@ class GCPComputeInstanceManager(InstanceManager):
         # The 'source' field of the attached_disk is a URL to the actual disk resource.
         # We need to parse it to get the disk name and zone.
         # Example: https://www.googleapis.com/compute/v1/projects/your-project/zones/your-zone/disks/your-disk-name
-        disk_url_parts = boot_disk.source.split("/")
+        disk_url_parts = (boot_disk.source or "").split("/")
+        if len(disk_url_parts) < 4 or disk_url_parts[-4] != "zones" or not disk_url_parts[-1]:
+            # An insert that failed before its disk was made can leave no usable
+            # source; there is then no disk to ask about.
+            self._logger.warning(
+                f"Boot disk of instance '{instance.name}' has no usable source "
+                f"({boot_disk.source!r}); reporting its disk details as unknown"
+            )
+            return None, None, None, None
         disk_name = disk_url_parts[-1]
         # Zone is two parts before the disk name in the URL
         # The URL structure implies: projects/PROJECT_ID/zones/ZONE/disks/DISK_NAME
@@ -2026,6 +2034,28 @@ class GCPComputeInstanceManager(InstanceManager):
         """
         instances = []
         for instance in instances_list:
+            # Decide whether the instance belongs in the result before asking anything
+            # more about it. Looking up a boot disk is a separate API call per
+            # instance, and the zone can hold instances of other jobs whose disks are
+            # missing or unreadable (an insert that failed partway leaves exactly
+            # that); those must not cost this job its view of its own pool.
+            inst_job_id = None
+            if instance.tags and instance.tags.items:
+                for tag in instance.tags.items:
+                    if tag.startswith(self._JOB_ID_TAG_PREFIX):
+                        inst_job_id = tag[len(self._JOB_ID_TAG_PREFIX) :]
+                        break
+            if inst_job_id is not None and job_id and inst_job_id != job_id:
+                self._logger.debug(
+                    f"Skipping instance {instance.name} because it has job_id {inst_job_id}"
+                )
+                continue
+            if inst_job_id is None and not include_non_job:
+                self._logger.debug(
+                    f"Skipping instance {instance.name} because it has no job_id tag"
+                )
+                continue
+
             # Extract instance type from URL (e.g., ".../machineTypes/n1-standard-1")
             instance_type = instance.machine_type.split("/")[-1]
 
@@ -2064,23 +2094,8 @@ class GCPComputeInstanceManager(InstanceManager):
                 self._logger.error(
                     f"Unknown instance state for instance {instance.name}: {instance.status}"
                 )
-            if instance.tags and instance.tags.items:
-                for tag in instance.tags.items:
-                    if tag.startswith(self._JOB_ID_TAG_PREFIX):
-                        inst_job_id = tag[len(self._JOB_ID_TAG_PREFIX) :]
-                        if job_id and inst_job_id != job_id:
-                            self._logger.debug(
-                                f"Skipping instance {instance.name} because it has job_id "
-                                f"{inst_job_id}"
-                            )
-                            break
-                        instance_info["job_id"] = inst_job_id
-                        break
-            if "job_id" not in instance_info and not include_non_job:
-                self._logger.debug(
-                    f"Skipping instance {instance.name} because it has no job_id tag"
-                )
-                continue  # Skip if no job_id tag found
+            if inst_job_id is not None:
+                instance_info["job_id"] = inst_job_id
 
             # Add IP addresses if available
             if instance.network_interfaces and len(instance.network_interfaces) > 0:
