@@ -825,7 +825,13 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             )
             await self._terminate_keepalive_instance(instance)
             del active[instance["id"]]
-        startup_overdue = [(i, s) for i, s in startup_overdue if i["state"] != "starting"]
+        # The terminations above were awaited, and an instance may have sent its first
+        # keep-alive meanwhile; it is no longer a startup failure
+        startup_overdue = [
+            (i, s)
+            for i, s in startup_overdue
+            if i["state"] != "starting" and i["id"] not in self._keepalive_last_heard
+        ]
 
         if not startup_overdue:
             return
@@ -835,6 +841,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             # only these specific instances failed. Terminate them and let the scaling
             # loop start replacements if needed.
             for instance, silent_for in startup_overdue:
+                if instance["id"] in self._keepalive_last_heard:
+                    # It sent its first keep-alive while an earlier termination was
+                    # being awaited
+                    continue
                 self._logger.warning(
                     f"Instance '{instance['id']}' has not sent its first keep-alive event "
                     f"{silent_for:.0f} seconds after starting "
@@ -845,6 +855,27 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             return
 
         # No instance has ever sent a keep-alive event
+        if len(startup_overdue) == len(active):
+            # Terminations above were awaited, and the scaling loop may have started
+            # replacements meanwhile. A replacement is still within its startup window,
+            # so the job must not be aborted over it: look at the pool again before
+            # deciding. This costs one listing, and only when an abort is in view.
+            overdue_ids = {i["id"] for i, _ in startup_overdue}
+            replaced_ids = {i["id"] for i, _ in wedged}
+            newcomers = [
+                instance["id"]
+                for instance in await self.list_job_instances()
+                if instance["state"] in ("running", "starting")
+                and instance["id"] not in overdue_ids
+                and instance["id"] not in replaced_ids
+                and instance["id"] not in self._deleted_instances
+            ]
+            if newcomers or self._keepalive_ever_heard:
+                active.update({instance_id: {"id": instance_id} for instance_id in newcomers})
+                if self._keepalive_ever_heard:
+                    # A keep-alive arrived meanwhile; the next pass will deal with any
+                    # instance that is still silent
+                    return
         if len(startup_overdue) == len(active):
             # Every instance failed to start; the startup script is probably broken.
             # Terminate everything and abort the job.
