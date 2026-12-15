@@ -193,8 +193,8 @@ Optional Parameters
 --simulate-spot-termination-after SECONDS  Number of seconds after worker start to simulate a spot termination notice [or ``RMS_CLOUD_TASKS_SIMULATE_SPOT_TERMINATION_AFTER``]
 --simulate-spot-termination-delay SECONDS  Number of seconds after a simulated spot termination notice to forcibly kill all running tasks [or ``RMS_CLOUD_TASKS_SIMULATE_SPOT_TERMINATION_DELAY``]
 --verbose                                  Set the console log level to DEBUG instead of INFO
---log-file LOG_FILE                        Also write log output to this file, appending if it exists; the task processes write their output, including anything the task function logs, to the same file. The directory must already exist [or ``RMS_CLOUD_TASKS_LOG_FILE``]
---log-file-level LEVEL                     Logging level for ``--log-file``: DEBUG, INFO, WARNING, ERROR, or CRITICAL, independent of ``--verbose`` [or ``RMS_CLOUD_TASKS_LOG_FILE_LEVEL``] (default DEBUG)
+--worker-log-file LOG_FILE                 Also write log output to this file, appending if it exists; the task processes write their output, including anything the task function logs, to the same file. The directory must already exist [or ``RMS_CLOUD_TASKS_WORKER_LOG_FILE``]
+--worker-log-file-level LEVEL              Logging level for ``--worker-log-file``: DEBUG, INFO, WARNING, ERROR, or CRITICAL, independent of ``--verbose`` [or ``RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL``] (default DEBUG)
 
 
 Specifying Additional Arguments

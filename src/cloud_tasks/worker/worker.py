@@ -294,16 +294,16 @@ def _parse_args(
         help="Set the log level to DEBUG",
     )
     parser.add_argument(
-        "--log-file",
+        "--worker-log-file",
         help="Also write log output, including that of the task processes, to this file, "
-        "appending if it exists [overrides $RMS_CLOUD_TASKS_LOG_FILE]",
+        "appending if it exists [overrides $RMS_CLOUD_TASKS_WORKER_LOG_FILE]",
     )
     parser.add_argument(
-        "--log-file-level",
+        "--worker-log-file-level",
         type=str.upper,
         choices=LOG_LEVEL_NAMES,
-        help="Logging level for --log-file, independent of --verbose "
-        "[overrides $RMS_CLOUD_TASKS_LOG_FILE_LEVEL] (default DEBUG)",
+        help="Logging level for --worker-log-file, independent of --verbose "
+        "[overrides $RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL] (default DEBUG)",
     )
 
     return parser.parse_args(args)
@@ -1785,7 +1785,7 @@ class Worker:
                 await asyncio.sleep(1)
 
     def _open_log_file(self, parsed_args: argparse.Namespace) -> None:
-        """Start writing log output to the file given by --log-file or the environment.
+        """Start writing log output to the file given by --worker-log-file or the environment.
 
         The path is made absolute so that the task processes, which open the same file,
         find it even if the task changes directory. Exits with status 1 if the level is
@@ -1794,11 +1794,11 @@ class Worker:
         Parameters:
             parsed_args: The parsed command line arguments.
         """
-        log_file = parsed_args.log_file or os.getenv("RMS_CLOUD_TASKS_LOG_FILE")
+        log_file = parsed_args.worker_log_file or os.getenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE")
         if not log_file:
             return
-        level_name = parsed_args.log_file_level or os.getenv(
-            "RMS_CLOUD_TASKS_LOG_FILE_LEVEL", "DEBUG"
+        level_name = parsed_args.worker_log_file_level or os.getenv(
+            "RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL", "DEBUG"
         )
         level_name = level_name.upper()
         if level_name not in LOG_LEVEL_NAMES:

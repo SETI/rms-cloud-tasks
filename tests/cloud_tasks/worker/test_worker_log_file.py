@@ -1,4 +1,4 @@
-"""Tests for the worker's --log-file and --log-file-level options."""
+"""Tests for the worker's --worker-log-file and --worker-log-file-level options."""
 
 import logging
 import os
@@ -34,16 +34,26 @@ def _log_files(root: logging.Logger) -> list[tuple[str, int]]:
 @pytest.mark.parametrize(
     ("argv", "env", "expected_level"),
     [
-        (["--log-file", "worker.log"], {}, logging.DEBUG),
-        (["--log-file", "worker.log", "--log-file-level", "warning"], {}, logging.WARNING),
+        (["--worker-log-file", "worker.log"], {}, logging.DEBUG),
+        (
+            ["--worker-log-file", "worker.log", "--worker-log-file-level", "warning"],
+            {},
+            logging.WARNING,
+        ),
         (
             [],
-            {"RMS_CLOUD_TASKS_LOG_FILE": "worker.log", "RMS_CLOUD_TASKS_LOG_FILE_LEVEL": "info"},
+            {
+                "RMS_CLOUD_TASKS_WORKER_LOG_FILE": "worker.log",
+                "RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL": "info",
+            },
             logging.INFO,
         ),
         (
-            ["--log-file", "worker.log", "--log-file-level", "ERROR"],
-            {"RMS_CLOUD_TASKS_LOG_FILE": "other.log", "RMS_CLOUD_TASKS_LOG_FILE_LEVEL": "INFO"},
+            ["--worker-log-file", "worker.log", "--worker-log-file-level", "ERROR"],
+            {
+                "RMS_CLOUD_TASKS_WORKER_LOG_FILE": "other.log",
+                "RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL": "INFO",
+            },
             logging.ERROR,
         ),
     ],
@@ -81,7 +91,7 @@ def test_worker_without_a_log_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With neither the argument nor the environment variable, no file is opened."""
-    monkeypatch.delenv("RMS_CLOUD_TASKS_LOG_FILE", raising=False)
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE", raising=False)
     monkeypatch.setattr(sys, "argv", _BASE_ARGV)
 
     worker = Worker(mock_worker_function)
@@ -95,10 +105,13 @@ def test_worker_without_a_log_file(
     [
         (
             [],
-            {"RMS_CLOUD_TASKS_LOG_FILE": "worker.log", "RMS_CLOUD_TASKS_LOG_FILE_LEVEL": "LOUD"},
+            {
+                "RMS_CLOUD_TASKS_WORKER_LOG_FILE": "worker.log",
+                "RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL": "LOUD",
+            },
             "Invalid log file level 'LOUD'",
         ),
-        (["--log-file", "missing-dir/worker.log"], {}, "Cannot open log file"),
+        (["--worker-log-file", "missing-dir/worker.log"], {}, "Cannot open log file"),
     ],
     ids=["bad-level", "unopenable-file"],
 )
