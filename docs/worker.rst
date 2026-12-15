@@ -329,7 +329,10 @@ Tasks that are still running when the instance goes are not acknowledged, so the
 messages become visible again and another worker runs them. That includes a task whose
 process is ended by the shutdown before the worker is: once a termination notice or a
 shutdown signal has arrived, a task process that exits without a result is retried
-whatever ``--retry-on-exit`` says, since it was interrupted rather than failed. When the job is run with the
+whatever ``--retry-on-exit`` says, since it was interrupted rather than failed. Two cases
+are left out: a task that ran past ``--max-runtime`` was ended for that, and is retried only
+if ``--retry-on-timeout`` says so; and tasks read from a local task file are never re-queued
+(see above). When the job is run with the
 ``run`` command, the pool manager then brings the pool back to size: a reclaimed GCP
 instance is stopped rather than deleted, and is started again; otherwise a replacement is
 created (see :ref:`config_zones`).

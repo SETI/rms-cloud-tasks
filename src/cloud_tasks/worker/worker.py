@@ -1365,20 +1365,24 @@ class Worker:
                             exit_code = None
                         task = process_data["task"]
                         elapsed_time = time.time() - process_data["start_time"]
+                        # Decided once: a termination notice or shutdown signal can set
+                        # retry_on_exit while the event is being sent, and the event and
+                        # the queue must agree on what happens to the task
+                        retry = self._data.retry_on_exit
                         logger.warning(
                             f"Worker #{worker_id} (PID {p.pid}) processing task "
                             f'"{task["task_id"]}" exited prematurely in {elapsed_time:.1f} seconds '
                             f"with exit code {exit_code}; "
-                            f"{'retrying' if self._data.retry_on_exit else 'not retrying'}"
+                            f"{'retrying' if retry else 'not retrying'}"
                         )
                         await self._log_task_exited(
                             task["task_id"],
-                            retry=self._data.retry_on_exit,
+                            retry=retry,
                             elapsed_time=elapsed_time,
                             exit_code=exit_code,
                         )
 
-                        if self._data.retry_on_exit:
+                        if retry:
                             self._num_tasks_retried += 1
                             await self._queue_retry_task_with_logging(task)
                         else:
