@@ -32,7 +32,7 @@ try:
 except ImportError:  # pragma: no cover - the resource module is unavailable on Windows
     resource = None  # type: ignore[assignment]
 
-from ..common.logging_config import configure_logging
+from ..common.logging_config import configure_logging, set_console_log_level
 from ..common.time_utils import utc_now_iso
 from ..queue_manager import QueueManager, create_queue
 
@@ -487,7 +487,7 @@ class Worker:
         parsed_args = _parse_args(argparser, args)
 
         if parsed_args.verbose:
-            logging.getLogger().setLevel(logging.DEBUG)
+            set_console_log_level(logging.DEBUG)
 
         logger.info("Configuration:")
 

@@ -6,11 +6,12 @@ import os
 import types
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from filecache import FCPath
 
+from cloud_tasks.common.logging_config import configure_logging
 from cloud_tasks.worker.worker import Worker, WorkerData
 
 _DEFAULT_ARGS = {
@@ -497,14 +498,28 @@ def test_worker_properties(mock_worker_function) -> None:
             assert worker._data.event_log_file == "temp_log.json"
 
 
-def test_worker_init_with_verbose_logging(mock_worker_function) -> None:
-    """Test Worker initialization with verbose logging."""
-    with patch("sys.argv", ["worker.py", "--verbose", "--provider", "AWS", "--job-id", "test-job"]):
-        with patch("logging.getLogger") as mock_get_logger:
-            mock_logger = MagicMock()
-            mock_get_logger.return_value = mock_logger
+def test_worker_init_with_verbose_logging(mock_worker_function: Any) -> None:
+    """--verbose shows DEBUG on the console, not only lets it past the root logger."""
+    root = logging.getLogger()
+    saved_level = root.level
+    saved_handlers = list(root.handlers)
+    saved_handler_levels = {handler: handler.level for handler in saved_handlers}
+    try:
+        configure_logging(level=logging.INFO)
+        argv = ["worker.py", "--verbose", "--provider", "AWS", "--job-id", "test-job"]
+        with patch("sys.argv", argv):
             _ = Worker(mock_worker_function)
-            mock_logger.setLevel.assert_called_once_with(logging.DEBUG)
+        console = [h for h in root.handlers if h.get_name() == "rms_cloud_tasks_console"]
+        assert [h.level for h in console] == [logging.DEBUG]
+    finally:
+        for handler in list(root.handlers):
+            if handler not in saved_handlers:
+                root.removeHandler(handler)
+        for handler in saved_handlers:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+            handler.setLevel(saved_handler_levels[handler])
+        root.setLevel(saved_level)
 
 
 def test_worker_init_event_log_to_queue_without_provider(mock_worker_function: Any) -> None:
