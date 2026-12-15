@@ -1107,13 +1107,23 @@ class TestDescribeUnpricedInstanceTypes:
         assert "(m5.large), but no on-demand price was found" in message
         assert "boot disk type(s)" not in message
 
-    def test_aws_single_boot_disk_type(self) -> None:
-        """AWS's single boot_disk_type setting is named like GCP's list."""
-        manager = _concrete_instance_manager()
+    def test_names_the_boot_disk_type_aws_pricing_used(self) -> None:
+        """For AWS the message names boot_disk_type, or the gp3 default, which pricing uses.
+
+        AWS pricing ignores boot_disk_types, so naming it would describe a setting that
+        had no effect.
+        """
+        from cloud_tasks.instance_manager.aws import AWSEC2InstanceManager
+
+        manager = AWSEC2InstanceManager.__new__(AWSEC2InstanceManager)
         manager._region = "us-east-1"
 
-        message = manager._describe_unpriced_instance_types(
-            {"m5.large": {}}, {"boot_disk_type": "gp2"}
+        set_type = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_type": "GP2", "boot_disk_types": ["io1"]}
+        )
+        default_type = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_types": ["io1"]}
         )
 
-        assert "in region us-east-1 with boot disk type(s) gp2," in message
+        assert "in region us-east-1 with boot disk type(s) gp2," in set_type
+        assert "in region us-east-1 with boot disk type(s) gp3," in default_type

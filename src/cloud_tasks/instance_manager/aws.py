@@ -413,6 +413,30 @@ class AWSEC2InstanceManager(InstanceManager):
 
         return instance_types
 
+    @staticmethod
+    def _effective_boot_disk_type(constraints: dict[str, Any] | None) -> str:
+        """Return the boot disk type that pricing uses: boot_disk_type, or gp3 if unset.
+
+        Parameters:
+            constraints: The boot disk constraints given to get_instance_pricing.
+
+        Returns:
+            str: The lowercased boot disk type.
+        """
+        boot_disk_type = (constraints or {}).get("boot_disk_type") or "gp3"
+        return str(boot_disk_type).lower()
+
+    def _priced_boot_disk_types(self, constraints: dict[str, Any]) -> list[str]:
+        """Return the single boot disk type AWS pricing uses, gp3 unless set.
+
+        Parameters:
+            constraints: The constraints given to get_instance_pricing.
+
+        Returns:
+            list[str]: The boot disk type.
+        """
+        return [self._effective_boot_disk_type(constraints)]
+
     async def get_instance_pricing(
         self,
         instance_types: dict[str, dict[str, Any]],
@@ -464,13 +488,17 @@ class AWSEC2InstanceManager(InstanceManager):
         if self._region is None:
             raise RuntimeError("Region must be specified")
 
-        boot_disk_type = "gp3"
-        if boot_disk_constraints is not None:
-            boot_disk_type = boot_disk_constraints.get("boot_disk_type", "gp3")
-            if boot_disk_type is not None:
-                boot_disk_type = boot_disk_type.lower()
-                if boot_disk_type not in ["gp2", "gp3", "io1", "io2", "st1", "sc1", "standard"]:
-                    raise ValueError(f"Invalid boot disk type: {boot_disk_type}")
+        boot_disk_type = self._effective_boot_disk_type(boot_disk_constraints)
+        if boot_disk_type not in [
+            "gp2",
+            "gp3",
+            "io1",
+            "io2",
+            "st1",
+            "sc1",
+            "standard",
+        ]:
+            raise ValueError(f"Invalid boot disk type: {boot_disk_type}")
 
         if use_spot:
             # Spot pricing

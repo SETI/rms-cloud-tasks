@@ -318,6 +318,23 @@ class InstanceManager(ABC):
             return float("inf")
         return float(price_info["total_price"]) / num_tasks
 
+    def _priced_boot_disk_types(self, constraints: dict[str, Any]) -> list[str]:
+        """Return the boot disk types that pricing looks up for these constraints.
+
+        Providers that price a single boot disk type, or that fill in a default,
+        override this so that messages name the setting pricing actually used.
+
+        Parameters:
+            constraints: The constraints given to get_instance_pricing.
+
+        Returns:
+            list[str]: The boot disk types, or an empty list if none were asked for.
+        """
+        boot_disk_types = constraints.get("boot_disk_types")
+        if isinstance(boot_disk_types, str):
+            return [boot_disk_types]
+        return list(boot_disk_types or [])
+
     def _describe_unpriced_instance_types(
         self, instance_types: dict[str, dict[str, Any]], constraints: dict[str, Any]
     ) -> str:
@@ -336,10 +353,7 @@ class InstanceManager(ABC):
         if len(names) > _MAX_INSTANCE_TYPES_NAMED:
             shown += f", and {len(names) - _MAX_INSTANCE_TYPES_NAMED} more"
         pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
-        # GCP takes a list of boot disk types, AWS a single one
-        boot_disk_types = constraints.get("boot_disk_types") or constraints.get("boot_disk_type")
-        if isinstance(boot_disk_types, str):
-            boot_disk_types = [boot_disk_types]
+        boot_disk_types = self._priced_boot_disk_types(constraints)
         disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
         region = getattr(self, "_region", None) or self.config.region
         return (
