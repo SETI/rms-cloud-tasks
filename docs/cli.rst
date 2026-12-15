@@ -430,18 +430,31 @@ Additional options:
 --explain         Before the list, show every instance type the instance type selection
                   options rule out, and which of them it fails
 
-If no instance type meets the selection options, the command says which options not one
-instance type offered satisfies, and the fewest changes that would allow one. The ``run``
-command logs the same explanation, and with ``-vv`` also logs, for each instance type, the
-options that ruled it out. For example:
+If no instance type meets the selection options, the command explains why instead of
+listing anything: which options not one of the instance types offered satisfies, the
+fewest changes that would allow one, and then every instance type with the options it
+fails, those nearest to qualifying first. The ``run`` command reports the same explanation
+as errors when it can't choose an instance type, so a job that won't start says why without
+any extra options. For example:
 
 .. code-block:: none
 
-   $ cloud_tasks list_instance_types --provider gcp --instance-types "n2-.*" --min-memory-per-cpu 16 --explain
-   ...
-   n2-highcpu-8: min_memory_per_cpu needs >= 16, has 1
-   n2-standard-8: min_memory_per_cpu needs >= 16, has 4
-   ...
+   $ cloud_tasks list_instance_types --provider gcp --instance-types "n2-.*" --min-memory-per-cpu 16
+   No instance types found
+   No instance type meets the requirements. Of the … instance types offered here:
+     these constraints are met by none of them:
+       min_memory_per_cpu: needs >= 16, closest available 8
+     the fewest changes that would allow an instance type:
+       min_memory_per_cpu would have to come down from 16 to 8, and … instance type(s)
+         would match
+     each instance type and the constraints it fails, those nearest to qualifying first:
+       n2-highcpu-2: min_memory_per_cpu needs >= 16, has 1
+       ...
+       n2-standard-8: min_memory_per_cpu needs >= 16, has 4
+       ...
+
+``--explain`` is for when some instance types do match and you want to know why the others
+don't.
 
 Examples:
 

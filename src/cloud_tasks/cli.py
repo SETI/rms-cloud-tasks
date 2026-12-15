@@ -2077,6 +2077,14 @@ async def list_instance_types_cmd(args: argparse.Namespace, config: Config) -> N
         constraints = vars(args)
         instances = await instance_manager.get_available_instance_types(constraints)
 
+        if not instances:
+            # The explanation lists every instance type and what rules it out, so
+            # --explain has nothing to add
+            print("No instance types found")
+            for line in await instance_manager.explain_no_instance_types(constraints):
+                print(line)
+            return
+
         if args.explain:
             all_instances = await instance_manager.get_available_instance_types()
             rejected = instance_manager.describe_rejected_instance_types(
@@ -2089,12 +2097,6 @@ async def list_instance_types_cmd(args: argparse.Namespace, config: Config) -> N
             for line in rejected:
                 print(f"  {line}")
             print()
-
-        if not instances:
-            print("No instance types found")
-            for line in await instance_manager.explain_no_instance_types(constraints):
-                print(line)
-            return
 
         # Apply text filter to all fields if specified
         if args.filter:

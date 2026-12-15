@@ -1415,6 +1415,45 @@ def test_run_argv_list_instance_types_explains_when_nothing_matches(
 
     assert code == 0
     out = capsys.readouterr().out
-    assert "1 of the 1 instance types offered are ruled out by the constraints:" in out
-    assert "  n2-standard-4: min_cpu needs >= 8, has 4" in out
+    # The explanation already lists each type's reasons, so --explain adds nothing
+    assert "ruled out by the constraints:" not in out
+    mock_im.describe_rejected_instance_types.assert_not_called()
     assert "No instance types found\nNo instance type meets the requirements.\n  min_cpu" in out
+
+
+def test_run_argv_list_instance_types_explain_shows_why_the_rest_were_ruled_out(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """With some types matching, --explain lists the ones ruled out before the table."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    mock_im = MagicMock()
+    matched = {"n2-standard-8": {"name": "n2-standard-8", "vcpu": 8}}
+    offered = {"n2-standard-4": {"name": "n2-standard-4", "vcpu": 4}, **matched}
+    mock_im.get_available_instance_types = AsyncMock(
+        side_effect=lambda constraints=None: matched if constraints else offered
+    )
+    mock_im.describe_rejected_instance_types = MagicMock(
+        return_value=["n2-standard-4: min_cpu needs >= 8, has 4"]
+    )
+    mock_im.get_instance_pricing = AsyncMock(return_value={})
+
+    with patch(
+        "cloud_tasks.cli.create_instance_manager", new_callable=AsyncMock, return_value=mock_im
+    ):
+        run_argv(
+            [
+                "list_instance_types",
+                "--config",
+                str(config_path),
+                "--provider",
+                "gcp",
+                "--min-cpu",
+                "8",
+                "--explain",
+            ]
+        )
+
+    out = capsys.readouterr().out
+    assert "1 of the 2 instance types offered are ruled out by the constraints:" in out
+    assert "  n2-standard-4: min_cpu needs >= 8, has 4" in out

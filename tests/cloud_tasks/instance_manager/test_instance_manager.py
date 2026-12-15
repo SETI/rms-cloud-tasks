@@ -822,18 +822,32 @@ class TestExplainInstanceTypeSelection:
         instance_types: list[dict[str, Any]],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """The run logs the summary as errors and the per-type detail at debug level."""
+        """A run that can't choose a type logs the summary and each type's reasons as errors.
+
+        The run is where the answer is needed, so the per-type reasons are not held back
+        for -vv.
+        """
         instance_manager.get_available_instance_types = AsyncMock(  # type: ignore[method-assign]
             return_value={info["name"]: info for info in instance_types}
         )
 
-        with caplog.at_level(logging.DEBUG):
+        with caplog.at_level(logging.WARNING):
             await instance_manager._report_no_instance_types({"min_cpu": 8})
 
         errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
-        debugs = [r.getMessage() for r in caplog.records if r.levelno == logging.DEBUG]
         assert errors[0].startswith("No instance type meets the requirements")
-        assert "Ruled out n2-standard-4: min_cpu needs >= 8, has 4" in debugs
+        assert "    c4-standard-4: min_cpu needs >= 8, has 4" in errors
+        assert "    n2-standard-4: min_cpu needs >= 8, has 4" in errors
+
+    def test_rejected_types_nearest_to_qualifying_come_first(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Types that fail fewer constraints are listed first, whatever their names."""
+        lines = instance_manager.describe_rejected_instance_types(
+            instance_types, {"min_cpu": 8, "min_total_memory": 16}
+        )
+        # c4 fails both, n2 only min_cpu, so n2 comes first despite its name
+        assert [line.split(":")[0] for line in lines] == ["n2-standard-4", "c4-standard-4"]
 
     def test_unknown_boot_disk_support_counts_as_meeting_the_constraint(
         self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]

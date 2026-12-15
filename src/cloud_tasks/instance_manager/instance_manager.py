@@ -705,19 +705,23 @@ class InstanceManager(ABC):
             constraints: The constraints to test them against
 
         Returns:
-            list[str]: One line per instance type that fails at least one constraint, in
-            name order, naming each failed constraint, what it asks for, and what the
-            instance type has.
+            list[str]: One line per instance type that fails at least one constraint,
+            naming each failed constraint, what it asks for, and what the instance type
+            has. The types that fail the fewest constraints, the nearest to qualifying,
+            come first, then by name, so that the top of a long list is the useful part.
         """
-        lines = []
-        for instance_info in sorted(instance_infos, key=lambda info: str(info.get("name"))):
+        rejected = []
+        for instance_info in instance_infos:
             failed = [
                 check
                 for check in self._check_instance_constraints(instance_info, constraints)
                 if not check.satisfied
             ]
-            if not failed:
-                continue
+            if failed:
+                rejected.append((len(failed), str(instance_info.get("name")), failed))
+
+        lines = []
+        for _, name, failed in sorted(rejected, key=lambda entry: entry[:2]):
             reasons = []
             for check in failed:
                 if check.prefer_larger is None:
@@ -727,7 +731,7 @@ class InstanceManager(ABC):
                     reasons.append(
                         f"{check.name} needs {comparison} {check.limit:g}, has {check.actual:g}"
                     )
-            lines.append(f"{instance_info.get('name')}: {'; '.join(reasons)}")
+            lines.append(f"{name}: {'; '.join(reasons)}")
         return lines
 
     async def explain_no_instance_types(self, constraints: dict[str, Any] | None) -> list[str]:
@@ -737,7 +741,8 @@ class InstanceManager(ABC):
         constraints, so the explanation can say which constraints not one of them
         satisfies, and, since constraints that are each met by some instance type can
         still be impossible to meet together, the smallest groups of constraints that
-        would have to be relaxed to allow one.
+        would have to be relaxed to allow one. Last comes every instance type with the
+        constraints it fails, nearest to qualifying first.
 
         Parameters:
             constraints: The constraints that selected nothing
@@ -796,10 +801,16 @@ class InstanceManager(ABC):
                 indent="  ",
             )
 
-        # Which constraints each instance type fails is too long to show by default, but
-        # it is what to look at when the summary above doesn't explain the choice
-        for line in self.describe_rejected_instance_types(all_instance_types.values(), constraints):
-            self._logger.debug(f"Ruled out {line}")
+        # The summary above says what to change; this says why each instance type was
+        # ruled out, which is what to look at when the summary doesn't explain it
+        rejected = self.describe_rejected_instance_types(all_instance_types.values(), constraints)
+        if rejected:
+            report(
+                "each instance type and the constraints it fails, those nearest to "
+                "qualifying first:",
+                indent="  ",
+            )
+            lines.extend(f"    {line}" for line in rejected)
         return lines
 
     async def _report_no_instance_types(self, constraints: dict[str, Any] | None) -> None:
