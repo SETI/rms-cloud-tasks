@@ -1864,7 +1864,9 @@ class GCPComputeInstanceManager(InstanceManager):
             List of instance dictionaries with id, type, state, creation_time, and zone.
 
         Raises:
-            ValueError: If no zone or region is specified and listing all zones fails
+            ValueError: If no zone is specified and listing the zones of the region fails
+            Exception: Whatever listing the instances of a zone raised; a zone is never
+                left out of the result because it could not be listed
         """
         if job_id:
             self._logger.debug(f"Listing running instances with job_id filter '{job_id}'")
@@ -1875,21 +1877,7 @@ class GCPComputeInstanceManager(InstanceManager):
 
         # If zones are specified, only query those zones
         if self._zones:
-            for zone_name in self._zones:
-                # List instances in the specified zone
-                self._logger.debug(f"Listing instances in zone {zone_name}")
-                request = compute_v1.ListInstancesRequest(project=self._project_id, zone=zone_name)
-
-                try:
-                    instances_list = self._get_compute_client().list(request=request)
-                    instances.extend(
-                        self._standardize_instance_data(instances_list, job_id, include_non_job)
-                    )
-                except Exception as e:
-                    self._logger.error(
-                        f"Error listing instances in zone {zone_name}: {e}", exc_info=True
-                    )
-                    raise
+            zone_names = list(self._zones)
         else:
             self._logger.debug(f"Listing instances in all zones of region {self._region}")
 
@@ -1898,45 +1886,41 @@ class GCPComputeInstanceManager(InstanceManager):
                 zones_request = compute_v1.ListZonesRequest(project=self._project_id)
                 zones = self._zones_client.list(request=zones_request)
 
-                # Filter zones by region if specified
-                filtered_zones = []
-                for zone in zones:
-                    # Extract region from zone name (e.g., us-central1-a -> us-central1)
-                    zone_region = "-".join(zone.name.split("-")[:-1])
-
-                    # Add to filtered list if in target region or no region filter
-                    if zone_region == self._region:
-                        filtered_zones.append(zone)
-
-                if not filtered_zones:
-                    self._logger.warning(f"No zones found in region {self._region}")
-                    return []  # Return empty list if no zones match the region filter
-
-                # For each zone, list instances
-                for zone in filtered_zones:
-                    self._logger.debug(f"Listing instances in zone {zone.name}")
-                    request = compute_v1.ListInstancesRequest(
-                        project=self._project_id, zone=zone.name
-                    )
-
-                    try:
-                        instances_list = self._get_compute_client().list(request=request)
-                        instances.extend(
-                            self._standardize_instance_data(instances_list, job_id, include_non_job)
-                        )
-                    except Exception as e:
-                        self._logger.warning(
-                            f"Error listing instances in zone {zone.name}: {e}", exc_info=True
-                        )
-                        # Continue to next zone instead of failing
-                        continue
+                # Keep the zones in the region (e.g., us-central1-a -> us-central1)
+                zone_names = [
+                    zone.name
+                    for zone in zones
+                    if "-".join(zone.name.split("-")[:-1]) == self._region
+                ]
             except Exception as e:
                 error_msg = f"Error listing zones in project {self._project_id}: {e}"
                 if "permission" in str(e).lower():
                     error_msg += "\nYou may not have sufficient permissions to list zones."
 
                 self._logger.error(error_msg)
-                raise ValueError(error_msg)
+                raise ValueError(error_msg) from e
+
+            if not zone_names:
+                self._logger.warning(f"No zones found in region {self._region}")
+                return []  # Return empty list if no zones match the region filter
+
+        # A zone that can't be listed fails the whole listing rather than being left out:
+        # a listing that is silently missing a zone reads as instances that don't exist,
+        # and the scaling loop would start more to replace them (#63)
+        for zone_name in zone_names:
+            self._logger.debug(f"Listing instances in zone {zone_name}")
+            request = compute_v1.ListInstancesRequest(project=self._project_id, zone=zone_name)
+
+            try:
+                instances_list = self._get_compute_client().list(request=request)
+                instances.extend(
+                    self._standardize_instance_data(instances_list, job_id, include_non_job)
+                )
+            except Exception as e:
+                self._logger.error(
+                    f"Error listing instances in zone {zone_name}: {e}", exc_info=True
+                )
+                raise
 
         return instances
 

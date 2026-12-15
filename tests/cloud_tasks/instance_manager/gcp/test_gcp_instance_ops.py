@@ -792,7 +792,7 @@ async def test_list_running_instances_zone_listing_error(
 async def test_list_running_instances_instance_listing_error(
     gcp_instance_manager_n1_n2: GCPComputeInstanceManager, mock_credentials: MagicMock
 ) -> None:
-    """Test handling when listing instances in a zone fails."""
+    """A zone of the region that can't be listed fails the whole listing."""
     # Arrange
     gcp_instance_manager_n1_n2 = deepcopy_gcp_instance_manager(gcp_instance_manager_n1_n2)
     mock_credentials = copy.deepcopy(mock_credentials)
@@ -825,14 +825,10 @@ async def test_list_running_instances_instance_listing_error(
     )
     gcp_instance_manager_n1_n2._get_compute_client = MagicMock(return_value=mock_compute_client)
 
-    # Act
-    instances = await gcp_instance_manager_n1_n2.list_running_instances()
-
-    # Assert
-    # Should still get instances from the successful zone
-    assert len(instances) == 1
-    assert instances[0]["id"] == "instance-1"
-    assert instances[0]["zone"] == "us-central1-a"
+    # A zone that can't be listed fails the listing, as it does when zones are
+    # configured; a partial listing would look like a pool missing its instances
+    with pytest.raises(RuntimeError, match="Failed to list instances"):
+        await gcp_instance_manager_n1_n2.list_running_instances()
 
 
 @pytest.mark.asyncio
