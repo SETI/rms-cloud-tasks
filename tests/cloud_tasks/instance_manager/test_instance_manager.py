@@ -710,7 +710,9 @@ class TestDescribeConstraintRelaxations:
         assert "2 instance type(s)" in lines[0]
         assert "min_cpu" in lines[1]
 
-    def test_orders_alternatives_by_the_types_they_admit(self, instance_manager, instance_types):
+    def test_orders_alternatives_by_the_types_they_admit(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """Alternatives are ordered by how many types they admit, not how many fail them.
 
         Three types fail only min_cpu, but relaxing it to the nearest one's 16 CPUs admits
@@ -733,13 +735,58 @@ class TestDescribeConstraintRelaxations:
         ]
 
     def test_instance_types_relaxation_counts_every_type_the_pattern_matches(
-        self, instance_manager, instance_types
-    ):
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """A quoted name becomes one more pattern, which matches as the constraint does."""
         n2 = [dict(instance_types[0], name=name) for name in ["n2-standard-4", "n2-standard-48"]]
         lines = instance_manager.describe_constraint_relaxations(n2, {"instance_types": ["^c4-"]})
         assert lines == [
             "instance_types would have to accept n2-standard-4, and 2 instance type(s) would match"
+        ]
+
+    def test_counts_types_against_every_constraint_once_relaxed(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A relaxation is counted against every constraint, not only those it relaxes.
+
+        With CPU wasting allowed, lowering min_memory_per_task to 8 GB fits two tasks on
+        each 16-GB ARM type, which then breaks max_tasks_per_instance, so only the 8-GB
+        type is admitted and the architecture alternative, which admits two, comes first.
+        """
+        base = instance_types[0]
+        x86 = [
+            dict(base, name=f"x86-{vcpu}-{index}", vcpu=vcpu, mem_gb=32)
+            for vcpu in [2, 1]
+            for index in range(2)
+        ]
+        arm = [
+            dict(base, name=f"arm-{index}", vcpu=2, mem_gb=mem_gb, architecture="ARM64")
+            for index, mem_gb in enumerate([8, 16, 16])
+        ]
+        constraints = {
+            "architecture": "ARM64",
+            "min_cpu": 8,
+            "min_memory_per_task": 32,
+            "max_tasks_per_instance": 1,
+            "cpus_per_task": 1,
+            "allow_cpu_wasting": True,
+        }
+        lines = instance_manager.describe_constraint_relaxations(x86 + arm, constraints)
+        assert lines == [
+            "architecture would have to accept X86_64 and min_cpu would have to come down "
+            "from 8 to 2, and 2 instance type(s) would match",
+            "min_cpu would have to come down from 8 to 2 and min_memory_per_task would have "
+            "to come down from 32 to 8, and 1 instance type(s) would match",
+        ]
+
+    def test_use_spot_relaxation_counts_types_without_spot(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Relaxing use_spot means running on demand, which every type allows."""
+        no_spot = [dict(info, supports_spot=False) for info in instance_types]
+        lines = instance_manager.describe_constraint_relaxations(no_spot, {"use_spot": True})
+        assert lines == [
+            "use_spot would have to accept not supported, and 2 instance type(s) would match"
         ]
 
     def test_equality_constraints_say_what_is_available(self, instance_manager, instance_types):
@@ -803,7 +850,9 @@ class TestExplainInstanceTypeSelection:
             n2, {"boot_disk_types": ["hd-balanced"]}
         )
 
-    def test_unmet_boot_disk_types_are_reported(self, instance_manager, instance_types):
+    def test_unmet_boot_disk_types_are_reported(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
         """Boot disk types that no instance type supports are named, with what is supported."""
         lines = instance_manager.describe_unmet_constraints(
             instance_types, {"boot_disk_types": "pd-extreme"}

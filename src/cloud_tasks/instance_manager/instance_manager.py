@@ -593,6 +593,7 @@ class InstanceManager(ABC):
         # The instance types that come closest, grouped by the set of constraints they
         # fail: the smallest of those sets are the smallest groups of constraints that have
         # to give way together
+        instance_infos = list(instance_infos)
         failures: dict[frozenset[str], list[list[ConstraintCheck]]] = {}
         for instance_info in instance_infos:
             checks = self._check_instance_constraints(instance_info, constraints)
@@ -638,47 +639,43 @@ class InstanceManager(ABC):
             """
             return min(group, key=lambda failed: max(shortfall(check) for check in failed))
 
-        def accepts(check: ConstraintCheck, target: Any) -> bool:
-            """Whether relaxing a constraint with no ordering to `target` lets a type in.
+        def admitted(targets: dict[str, Any]) -> int:
+            """Count the instance types that would match with these constraints relaxed.
 
-            instance_types is relaxed to accept the quoted name as one more pattern, which
-            is matched as the constraint matches its patterns, so it can let in other types
-            whose names begin the same way. boot_disk_types is relaxed to accept the values
-            quoted, a comma-separated list, so a type is let in if it has any one of them.
-
-            Parameters:
-                check: A constraint the instance type failed
-                target: The value the constraint would be relaxed to accept
-
-            Returns:
-                bool: True if the instance type would then meet the constraint.
-            """
-            if check.name == "instance_types":
-                return re.match(str(target), str(check.actual)) is not None
-            quoted = set(str(target).split(", ")) - {"none"}
-            return bool(quoted & set(str(check.actual).split(", ")))
-
-        def admitted(group: list[list[ConstraintCheck]], targets: dict[str, Any]) -> int:
-            """Count the instance types that these relaxed limits would let in.
+            Every constraint is tested again under the relaxed configuration, because
+            relaxing one can change others: with CPU wasting allowed, a smaller
+            min_memory_per_task can fit more tasks on an instance type and so break
+            max_tasks_per_instance. instance_types is relaxed to accept the quoted name as
+            one more pattern, which can let in other types whose names begin the same way,
+            boot_disk_types to accept the types quoted, and use_spot to on-demand.
 
             Parameters:
-                group: One entry per instance type, each the checks that type failed.
                 targets: The constraint name mapped to the value it would be relaxed to.
 
             Returns:
                 int: How many instance types would then match.
             """
-            total = 0
-            for failed in group:
-                if all(
-                    accepts(check, targets[check.name])
-                    if check.prefer_larger is None
-                    else (check.actual >= targets[check.name]) == bool(check.prefer_larger)
-                    or check.actual == targets[check.name]
-                    for check in failed
-                ):
-                    total += 1
-            return total
+            relaxed = dict(constraints or {})
+            for name, target in targets.items():
+                if name == "instance_types":
+                    patterns = relaxed[name]
+                    if isinstance(patterns, str):
+                        patterns = [patterns]
+                    relaxed[name] = [*patterns, str(target)]
+                elif name == "boot_disk_types":
+                    relaxed[name] = [t for t in str(target).split(", ") if t != "none"]
+                elif name == "use_spot":
+                    # The only way to accept a type without spot is not to use spot
+                    relaxed[name] = False
+                else:
+                    relaxed[name] = target
+            return sum(
+                all(
+                    check.satisfied
+                    for check in self._check_instance_constraints(instance_info, relaxed)
+                )
+                for instance_info in instance_infos
+            )
 
         fewest = min(len(key) for key in failures)
         alternatives = []
@@ -690,7 +687,7 @@ class InstanceManager(ABC):
             # separately, which can describe a machine that doesn't exist
             reference = {check.name: check for check in closest(group)}
             targets = {name: check.actual for name, check in reference.items()}
-            alternatives.append((admitted(group, targets), key, reference))
+            alternatives.append((admitted(targets), key, reference))
         # Prefer the alternatives that let in the most instance types
         alternatives.sort(key=lambda alternative: (-alternative[0], sorted(alternative[1])))
 
