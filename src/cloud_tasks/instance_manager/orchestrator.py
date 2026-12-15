@@ -752,6 +752,25 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             self._logger.info("Keep-alive monitor loop cancelled")
             raise
 
+    def _still_awaiting_first_keepalive(self, instance_id: str) -> bool:
+        """Whether an instance found overdue for its first keep-alive still is.
+
+        _check_keepalives awaits terminations, and meanwhile the instance may send its
+        first keep-alive, or be reclaimed or restarted, which clears its startup clock.
+        Either way it is no longer the overdue instance this pass found.
+
+        Parameters:
+            instance_id: The ID of the instance found overdue earlier in this pass.
+
+        Returns:
+            bool: True if its startup clock is still running and it has sent no
+            keep-alive.
+        """
+        return (
+            instance_id in self._keepalive_first_seen
+            and instance_id not in self._keepalive_last_heard
+        )
+
     async def _check_keepalives(self) -> None:
         """Check all job instances for overdue keep-alive events.
 
@@ -818,9 +837,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         # otherwise blame the startup script for a capacity or provider problem.
         wedged = [(i, s) for i, s in startup_overdue if i["state"] == "starting"]
         for instance, silent_for in wedged:
-            if instance["id"] in self._keepalive_last_heard:
-                # It booted and sent its first keep-alive while an earlier termination was
-                # being awaited; it is no longer wedged, and stays in the pool
+            if not self._still_awaiting_first_keepalive(instance["id"]):
+                # While an earlier termination was being awaited it booted and sent its
+                # first keep-alive, or it was restarted with a fresh startup window; it
+                # is no longer wedged, and stays in the pool
                 continue
             self._logger.warning(
                 f"Instance '{instance['id']}' is still starting {silent_for:.0f} seconds after "
@@ -830,11 +850,11 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             await self._terminate_keepalive_instance(instance)
             del active[instance["id"]]
         # The terminations above were awaited, and an instance may have sent its first
-        # keep-alive meanwhile; it is no longer a startup failure
+        # keep-alive or been restarted meanwhile; it is no longer a startup failure
         startup_overdue = [
             (i, s)
             for i, s in startup_overdue
-            if i["state"] != "starting" and i["id"] not in self._keepalive_last_heard
+            if i["state"] != "starting" and self._still_awaiting_first_keepalive(i["id"])
         ]
 
         if not startup_overdue:
@@ -845,9 +865,9 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             # only these specific instances failed. Terminate them and let the scaling
             # loop start replacements if needed.
             for instance, silent_for in startup_overdue:
-                if instance["id"] in self._keepalive_last_heard:
-                    # It sent its first keep-alive while an earlier termination was
-                    # being awaited
+                if not self._still_awaiting_first_keepalive(instance["id"]):
+                    # It sent its first keep-alive, or was restarted, while an earlier
+                    # termination was being awaited
                     continue
                 self._logger.warning(
                     f"Instance '{instance['id']}' has not sent its first keep-alive event "

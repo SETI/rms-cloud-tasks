@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -732,20 +733,38 @@ async def test_check_keepalives_spares_an_instance_heard_from_meanwhile(
     assert orchestrator.keepalive_abort_reason is None
 
 
+def _heard_from(orchestrator: Any, instance_id: str) -> None:
+    """The instance's worker sends its first keep-alive."""
+    orchestrator.record_keepalive(instance_id)
+
+
+def _restarted(orchestrator: Any, instance_id: str) -> None:
+    """The instance is reclaimed and restarted, which clears its startup clock."""
+    orchestrator._keepalive_first_seen.pop(instance_id, None)
+    orchestrator._keepalive_last_heard.pop(instance_id, None)
+
+
 @pytest.mark.asyncio
-async def test_check_keepalives_spares_a_wedged_candidate_heard_from_meanwhile(
-    orchestrator: Any,
+@pytest.mark.parametrize("meanwhile", [_heard_from, _restarted], ids=["heard-from", "restarted"])
+@pytest.mark.parametrize("state", ["starting", "running"], ids=["wedged", "startup-failure"])
+async def test_check_keepalives_spares_a_candidate_that_changed_meanwhile(
+    orchestrator: Any, meanwhile: Callable[[Any, str], None], state: str
 ) -> None:
-    """A starting instance that boots while another is being terminated is not terminated."""
+    """A candidate that boots or restarts while another is terminated is not terminated.
+
+    A starting candidate is wedged; a running one, once other instances have sent
+    keep-alives, is an individual startup failure. Both are terminated one at a time.
+    """
     import time
 
     orchestrator._keepalive_startup_timeout = 600.0
     orchestrator._keepalive_timeout = 300.0
     orchestrator._running = True
+    orchestrator._keepalive_ever_heard = state == "running"
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[
-            _make_instance("instance-2", state="starting"),
-            _make_instance("instance-3", state="starting"),
+            _make_instance("instance-2", state=state),
+            _make_instance("instance-3", state=state),
         ]
     )
     orchestrator._terminate_all_instances_locked = AsyncMock()
@@ -755,8 +774,8 @@ async def test_check_keepalives_spares_a_wedged_candidate_heard_from_meanwhile(
     }
 
     async def terminate(instance_id: str, zone: str | None = None) -> None:
-        # instance-3's worker comes up while instance-2 is being terminated
-        orchestrator.record_keepalive("instance-3")
+        # instance-3 changes while instance-2 is being terminated
+        meanwhile(orchestrator, "instance-3")
 
     orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
 
