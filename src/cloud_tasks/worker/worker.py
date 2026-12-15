@@ -32,7 +32,12 @@ try:
 except ImportError:  # pragma: no cover - the resource module is unavailable on Windows
     resource = None  # type: ignore[assignment]
 
-from ..common.logging_config import configure_logging, set_console_log_level
+from ..common.logging_config import (
+    LOG_LEVEL_NAMES,
+    add_log_file,
+    configure_logging,
+    set_console_log_level,
+)
 from ..common.time_utils import utc_now_iso
 from ..queue_manager import QueueManager, create_queue
 
@@ -288,6 +293,18 @@ def _parse_args(
         action="store_true",
         help="Set the log level to DEBUG",
     )
+    parser.add_argument(
+        "--log-file",
+        help="Also write log output, including that of the task processes, to this file, "
+        "appending if it exists [overrides $RMS_CLOUD_TASKS_LOG_FILE]",
+    )
+    parser.add_argument(
+        "--log-file-level",
+        type=str.upper,
+        choices=LOG_LEVEL_NAMES,
+        help="Logging level for --log-file, independent of --verbose "
+        "[overrides $RMS_CLOUD_TASKS_LOG_FILE_LEVEL] (default DEBUG)",
+    )
 
     return parser.parse_args(args)
 
@@ -417,6 +434,8 @@ class WorkerData:
         self.event_log_queue_name: str | None = None
         self.event_log_to_file: bool = False  #: Whether to log events to a file
         self.event_log_file: str | None = None  #: The name of the file to log events to
+        self.log_file: str | None = None  #: The file to also write log output to
+        self.log_file_level: int = logging.DEBUG  #: The logging level for log_file
         #: The interval in seconds between keep-alive events (0 disables them)
         self.keepalive_interval: float = 60.0
         self.instance_type: str | None = None  #: The instance type this task is running on
@@ -489,11 +508,17 @@ class Worker:
         if parsed_args.verbose:
             set_console_log_level(logging.DEBUG)
 
-        logger.info("Configuration:")
-
         # Create the inheritable properties object first
         self._data = WorkerData()
         self._data.args = parsed_args
+
+        # Open the log file before logging the configuration, so that the file has it too
+        self._open_log_file(parsed_args)
+
+        logger.info("Configuration:")
+        logger.info(f"  Log file: {self._data.log_file}")
+        if self._data.log_file is not None:
+            logger.info(f"  Log file level: {logging.getLevelName(self._data.log_file_level)}")
 
         # Set up multiprocessing events
         self._data.shutdown_event = cast(MP_Event, MP_CTX.Event())
@@ -1759,6 +1784,38 @@ class Worker:
                 logger.error(f"Error in visibility renewal worker: {e}", exc_info=True)
                 await asyncio.sleep(1)
 
+    def _open_log_file(self, parsed_args: argparse.Namespace) -> None:
+        """Start writing log output to the file given by --log-file or the environment.
+
+        The path is made absolute so that the task processes, which open the same file,
+        find it even if the task changes directory. Exits with status 1 if the level is
+        not a known level name or the file cannot be opened.
+
+        Parameters:
+            parsed_args: The parsed command line arguments.
+        """
+        log_file = parsed_args.log_file or os.getenv("RMS_CLOUD_TASKS_LOG_FILE")
+        if not log_file:
+            return
+        level_name = parsed_args.log_file_level or os.getenv(
+            "RMS_CLOUD_TASKS_LOG_FILE_LEVEL", "DEBUG"
+        )
+        level_name = level_name.upper()
+        if level_name not in LOG_LEVEL_NAMES:
+            logger.error(
+                f"Invalid log file level {level_name!r}; use one of {', '.join(LOG_LEVEL_NAMES)}"
+            )
+            sys.exit(1)
+        log_file = os.path.abspath(log_file)
+        level = logging.getLevelNamesMapping()[level_name]
+        try:
+            add_log_file(log_file, level)
+        except OSError as e:
+            logger.error(f"Cannot open log file {log_file}: {e}")
+            sys.exit(1)
+        self._data.log_file = log_file
+        self._data.log_file_level = level
+
     @staticmethod
     def _worker_process_main(
         worker_id: int,
@@ -1779,6 +1836,17 @@ class Worker:
             format=f"%(asctime)s - Process-{worker_id} - %(levelname)s - %(message)s",
         )
         logger = logging.getLogger(f"worker-{worker_id}")
+
+        # A spawned process starts with only the console handler, so the task's output
+        # reaches the log file only if this process opens the file too. Each record is
+        # appended in a single write, so the processes' lines do not split each other.
+        if worker_data.log_file is not None:
+            try:
+                add_log_file(worker_data.log_file, worker_data.log_file_level)
+            except OSError as e:
+                logger.warning(
+                    f"Worker #{worker_id}: Cannot open log file {worker_data.log_file}: {e}"
+                )
 
         # Apply the memory limit, if any, before running the task so the OS enforces it;
         # allocations beyond the limit fail and raise MemoryError

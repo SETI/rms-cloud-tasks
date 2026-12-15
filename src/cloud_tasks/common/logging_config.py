@@ -64,6 +64,8 @@ class MicrosecondFormatter(logging.Formatter):
 LOG_FORMAT = "%(asctime)s %(levelname)s - %(message)s"
 #: Timestamp format; MicrosecondFormatter shortens ".%f" to milliseconds.
 LOG_DATE_FORMAT = "%Y-%m-%d %H:%M:%S.%f"
+#: Level names accepted for a log file's level, most verbose first.
+LOG_LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 # Names of the handlers this module installs on the root logger, so that they can be
 # found again to change their levels or replace them.

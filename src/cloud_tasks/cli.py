@@ -22,6 +22,7 @@ from tqdm import tqdm  # type: ignore[import-untyped]
 
 from .common.config import Config, load_config
 from .common.logging_config import (
+    LOG_LEVEL_NAMES,
     add_log_file,
     configure_logging,
     remove_log_file,
@@ -2584,7 +2585,7 @@ def add_common_args(
     parser.add_argument(
         "--log-file-level",
         type=str.upper,
-        choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
+        choices=LOG_LEVEL_NAMES,
         default="DEBUG",
         help="Logging level for --log-file, independent of --verbose (default: DEBUG)",
     )

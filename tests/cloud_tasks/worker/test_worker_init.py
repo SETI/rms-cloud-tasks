@@ -40,6 +40,8 @@ _DEFAULT_ARGS = {
     "event_log_to_queue": False,
     "keepalive_interval": None,
     "verbose": False,
+    "log_file": None,
+    "log_file_level": None,
     "retry_on_timeout": None,
     "retry_on_exception": None,
     "retry_on_exit": None,
@@ -498,28 +500,18 @@ def test_worker_properties(mock_worker_function) -> None:
             assert worker._data.event_log_file == "temp_log.json"
 
 
-def test_worker_init_with_verbose_logging(mock_worker_function: Any) -> None:
+def test_worker_init_with_verbose_logging(
+    mock_worker_function: Any, restore_root_logging: logging.Logger
+) -> None:
     """--verbose shows DEBUG on the console, not only lets it past the root logger."""
-    root = logging.getLogger()
-    saved_level = root.level
-    saved_handlers = list(root.handlers)
-    saved_handler_levels = {handler: handler.level for handler in saved_handlers}
-    try:
-        configure_logging(level=logging.INFO)
-        argv = ["worker.py", "--verbose", "--provider", "AWS", "--job-id", "test-job"]
-        with patch("sys.argv", argv):
-            _ = Worker(mock_worker_function)
-        console = [h for h in root.handlers if h.get_name() == "rms_cloud_tasks_console"]
-        assert [h.level for h in console] == [logging.DEBUG]
-    finally:
-        for handler in list(root.handlers):
-            if handler not in saved_handlers:
-                root.removeHandler(handler)
-        for handler in saved_handlers:
-            if handler not in root.handlers:
-                root.addHandler(handler)
-            handler.setLevel(saved_handler_levels[handler])
-        root.setLevel(saved_level)
+    configure_logging(level=logging.INFO)
+    argv = ["worker.py", "--verbose", "--provider", "AWS", "--job-id", "test-job"]
+    with patch("sys.argv", argv):
+        _ = Worker(mock_worker_function)
+    console = [
+        h for h in restore_root_logging.handlers if h.get_name() == "rms_cloud_tasks_console"
+    ]
+    assert [h.level for h in console] == [logging.DEBUG]
 
 
 def test_worker_init_event_log_to_queue_without_provider(mock_worker_function: Any) -> None:
