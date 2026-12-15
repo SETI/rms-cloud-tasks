@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.api_core.exceptions import NotFound  # type: ignore[import-not-found, import-untyped]
 
+from cloud_tasks.common.base import IncompleteInstanceListError
 from cloud_tasks.instance_manager.gcp import GCPComputeInstanceManager
 
 from .conftest import deepcopy_gcp_instance_manager
@@ -826,9 +827,13 @@ async def test_list_running_instances_instance_listing_error(
     gcp_instance_manager_n1_n2._get_compute_client = MagicMock(return_value=mock_compute_client)
 
     # A zone that can't be listed fails the listing, as it does when zones are
-    # configured; a partial listing would look like a pool missing its instances
-    with pytest.raises(RuntimeError, match="Failed to list instances"):
+    # configured; a partial listing would look like a pool missing its instances. The
+    # error still carries what the other zones held.
+    with pytest.raises(IncompleteInstanceListError, match="Failed to list instances") as info:
         await gcp_instance_manager_n1_n2.list_running_instances()
+    assert [i["id"] for i in info.value.instances] == ["instance-1"]
+    assert list(info.value.failures) == ["us-central1-b"]
+    assert mock_compute_client.list.call_count == 2
 
 
 @pytest.mark.asyncio

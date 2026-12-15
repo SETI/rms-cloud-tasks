@@ -19,6 +19,7 @@ import shortuuid
 from google.api_core.exceptions import NotFound  # type: ignore[import-not-found, import-untyped]
 from google.cloud import billing, compute_v1  # type: ignore[import-not-found, import-untyped]
 
+from ..common.base import IncompleteInstanceListError
 from ..common.config import GCPConfig
 from ..common.gcp_credentials import load_runner_credentials
 from .instance_manager import InstanceManager
@@ -1865,8 +1866,9 @@ class GCPComputeInstanceManager(InstanceManager):
 
         Raises:
             ValueError: If no zone is specified and listing the zones of the region fails
-            Exception: Whatever listing the instances of a zone raised; a zone is never
-                left out of the result because it could not be listed
+            IncompleteInstanceListError: If the instances of some zones could not be
+                listed; it holds the instances of the zones that could be, and each failed
+                zone's exception. A zone is never silently left out of the result.
         """
         if job_id:
             self._logger.debug(f"Listing running instances with job_id filter '{job_id}'")
@@ -1906,7 +1908,10 @@ class GCPComputeInstanceManager(InstanceManager):
 
         # A zone that can't be listed fails the whole listing rather than being left out:
         # a listing that is silently missing a zone reads as instances that don't exist,
-        # and the scaling loop would start more to replace them (#63)
+        # and the scaling loop would start more to replace them (#63). The other zones are
+        # still listed, and the error carries their instances, for a caller such as the
+        # end of a job that must act on every instance it can find.
+        failures: dict[str, Exception] = {}
         for zone_name in zone_names:
             self._logger.debug(f"Listing instances in zone {zone_name}")
             request = compute_v1.ListInstancesRequest(project=self._project_id, zone=zone_name)
@@ -1920,8 +1925,12 @@ class GCPComputeInstanceManager(InstanceManager):
                 self._logger.error(
                     f"Error listing instances in zone {zone_name}: {e}", exc_info=True
                 )
-                raise
+                failures[zone_name] = e
 
+        if failures:
+            raise IncompleteInstanceListError(instances, failures) from next(
+                iter(failures.values())
+            )
         return instances
 
     def _get_boot_disk_info(
