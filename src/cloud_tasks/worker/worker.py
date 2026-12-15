@@ -1042,8 +1042,8 @@ class Worker:
     ) -> None:
         """Log a task timed out event.
 
-        The send to the event queue is tried several times, since a task whose timeout
-        is never reported has to be run again for the job to learn its outcome.
+        The send to the event queue is tried several times, since the job learns a
+        timed-out task's outcome only from this event.
         """
         await self._log_event(
             {
@@ -1773,7 +1773,6 @@ class Worker:
                     # The retry flag must match what happens to the message below, or
                     # the task database marks the task terminally timed out while the
                     # message goes back on the queue for another attempt
-                    timeout_reported = True
                     try:
                         await self._log_task_timed_out(
                             task["task_id"],
@@ -1785,30 +1784,20 @@ class Worker:
                         # The process is already gone. A failure to report it must not
                         # stop this monitor for every later task; the result handler
                         # would then see the killed process as one that exited by itself.
-                        timeout_reported = False
+                        # The task is still retried or acknowledged as configured, even
+                        # though the job then has no outcome for it (#72).
                         logger.error(
                             f"Error logging the timeout of task {task['task_id']}: {e}",
                             exc_info=True,
                         )
 
-                    # Mark task as failed in the queue. A task whose timeout could not be
-                    # reported, even after several attempts to send the event, goes back on
-                    # the queue even if timeouts are not retried: acknowledging it would
-                    # leave the job without any outcome for it, and `cloud_tasks run`
-                    # waiting for one. Run again, it reports one.
+                    # Mark task as failed in the queue
                     try:
-                        if self._data.retry_on_timeout or not timeout_reported:
+                        if self._data.retry_on_timeout:
                             self._num_tasks_retried += 1
-                            if self._data.retry_on_timeout:
-                                logger.info(
-                                    f"Worker #{worker_id}: Task {task['task_id']} will be retried"
-                                )
-                            else:
-                                logger.warning(
-                                    f"Worker #{worker_id}: Task {task['task_id']} will be "
-                                    "retried, though timeouts are not retried, because its "
-                                    "timeout could not be reported"
-                                )
+                            logger.info(
+                                f"Worker #{worker_id}: Task {task['task_id']} will be retried"
+                            )
                             try:
                                 await self._queue_retry_task_with_logging(task)
                             except Exception as e:
