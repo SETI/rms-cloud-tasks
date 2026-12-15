@@ -850,12 +850,26 @@ class Worker:
         """Whether the worker is running on a spot instance."""
         return self._data.is_spot or self._data.simulate_spot_termination_after is not None
 
+    def _retry_interrupted_tasks(self) -> None:
+        """Put back on the queue any task whose process exits from now on.
+
+        Once the worker is shutting down, or the instance is about to be reclaimed, a
+        task process that exits without a result was interrupted rather than failed:
+        the same signal can reach it as reached the worker, or the instance can go.
+        Its task must run again elsewhere, whatever --retry-on-exit says about tasks
+        that exit on their own.
+        """
+        if not self._data.retry_on_exit:
+            logger.info("Tasks interrupted from now on will be retried, not acknowledged")
+            self._data.retry_on_exit = True
+
     def _signal_handler(self, signum: int, frame: Any) -> None:
         """Handle termination signals."""
         signal_name = signal.Signals(signum).name
         logger.warning(f"Received signal {signal_name}, initiating graceful shutdown")
         if self._data.shutdown_event is not None:
             self._data.shutdown_event.set()
+        self._retry_interrupted_tasks()
         signal.signal(signal.SIGINT, signal.SIG_DFL)  # So a second time will kill the process
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
@@ -1451,6 +1465,7 @@ class Worker:
                     logger.warning("Instance termination notice received")
                     if self._data.termination_event is not None:
                         self._data.termination_event.set()
+                    self._retry_interrupted_tasks()
                     await self._log_spot_termination()
                     # When the termination actually occurs, we don't need to do anything;
                     # this instance will simply stop running. If the workers were in the

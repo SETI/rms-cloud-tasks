@@ -311,6 +311,65 @@ def test_signal_handler(mock_worker_function, caplog):
 
 
 @pytest.mark.asyncio
+async def test_task_interrupted_by_shutdown_is_retried_not_acknowledged(
+    mock_worker_function: Any,
+) -> None:
+    """A task process that exits after a shutdown signal was interrupted, so it is retried.
+
+    The signal that stops the worker can reach its task processes too. With the default
+    retry_on_exit=False such an exit was acknowledged, and the task was lost.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+        assert not worker._data.retry_on_exit
+        with patch("signal.signal"):
+            worker._signal_handler(signal.SIGTERM, None)
+        assert worker._data.retry_on_exit is True
+
+        worker._running = True
+        mock_queue = AsyncMock()
+        worker._task_queue = mock_queue
+        mock_process = MagicMock()
+        mock_process.pid = 123
+        mock_process.is_alive.return_value = False
+        mock_process.exitcode = -15
+        worker._processes = {
+            1: {
+                "worker_id": 1,
+                "process": mock_process,
+                "start_time": time.time(),
+                "task": {"task_id": "t1", "data": {}, "ack_id": "ack-1"},
+            }
+        }
+
+        async def stop(*args: Any, **kwargs: Any) -> None:
+            worker._running = False
+
+        with patch("asyncio.sleep", side_effect=stop):
+            await worker._handle_results()
+
+        mock_queue.retry_task.assert_called_once_with("ack-1")
+        mock_queue.acknowledge_task.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_termination_notice_makes_interrupted_tasks_retry(
+    mock_worker_function: Any,
+) -> None:
+    """After a spot termination notice, exiting task processes are retried too."""
+    with patch("sys.argv", ["worker.py", "--provider", "GCP", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+        worker._running = True
+        worker._check_termination_notice = AsyncMock(return_value=True)
+        worker._log_spot_termination = AsyncMock()
+
+        await worker._check_termination_loop()
+
+        assert worker._data.received_termination_notice
+        assert worker._data.retry_on_exit is True
+
+
+@pytest.mark.asyncio
 async def test_wait_for_shutdown_graceful(mock_worker_function: Any) -> None:
     """Test _wait_for_shutdown when processes exit gracefully."""
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "jid"]):
