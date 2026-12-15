@@ -897,6 +897,30 @@ class TestExplainInstanceTypeSelection:
         ]
 
 
+@pytest.mark.asyncio
+async def test_aws_available_instance_types_without_constraints() -> None:
+    """The AWS catalogue can be listed with no constraints, as the no-match explanation does."""
+    page = {
+        "InstanceTypes": [
+            {
+                "InstanceType": "m8g.large",
+                "BareMetal": False,
+                "SupportedUsageClasses": ["on-demand", "spot"],
+                "VCpuInfo": {"DefaultVCpus": 2},
+                "ProcessorInfo": {"SupportedArchitectures": ["arm64"]},
+                "MemoryInfo": {"SizeInMiB": 8192},
+            }
+        ]
+    }
+    ec2 = MagicMock()
+    ec2.get_paginator.return_value.paginate.return_value = [page]
+    with patch("cloud_tasks.instance_manager.aws.boto3.client", return_value=ec2):
+        manager = AWSEC2InstanceManager(AWSConfig(region="us-west-2"))
+        instance_types = await manager.get_available_instance_types()
+
+    assert list(instance_types) == ["m8g.large"]
+
+
 class TestZoneSelection:
     """Validates how the permitted zones are recorded and rotated through."""
 
@@ -1255,27 +1279,3 @@ class TestBootDiskSizePerTask:
         # 8 vCPUs at 10 GB each is more than the 4 tasks at 10 GB each
         assert instance_manager._get_boot_disk_size(instance_info, constraints) == 80
         assert instance_manager._get_boot_disk_size(instance_info, {}) == 10
-
-
-@pytest.mark.asyncio
-async def test_aws_available_instance_types_without_constraints() -> None:
-    """The AWS catalogue can be listed with no constraints, as the no-match explanation does."""
-    page = {
-        "InstanceTypes": [
-            {
-                "InstanceType": "m8g.large",
-                "BareMetal": False,
-                "SupportedUsageClasses": ["on-demand", "spot"],
-                "VCpuInfo": {"DefaultVCpus": 2},
-                "ProcessorInfo": {"SupportedArchitectures": ["arm64"]},
-                "MemoryInfo": {"SizeInMiB": 8192},
-            }
-        ]
-    }
-    ec2 = MagicMock()
-    ec2.get_paginator.return_value.paginate.return_value = [page]
-    with patch("cloud_tasks.instance_manager.aws.boto3.client", return_value=ec2):
-        manager = AWSEC2InstanceManager(AWSConfig(region="us-west-2"))
-        instance_types = await manager.get_available_instance_types()
-
-    assert list(instance_types) == ["m8g.large"]
