@@ -638,6 +638,22 @@ class InstanceManager(ABC):
             """
             return min(group, key=lambda failed: max(shortfall(check) for check in failed))
 
+        def accepts(check: ConstraintCheck, target: Any) -> bool:
+            """Whether relaxing a constraint with no ordering to `target` lets a type in.
+
+            The constraint is relaxed to accept the values quoted, a comma-separated list
+            for boot_disk_types, so a type is let in if it has any one of them.
+
+            Parameters:
+                check: A constraint the instance type failed
+                target: The value the constraint would be relaxed to accept
+
+            Returns:
+                bool: True if the instance type would then meet the constraint.
+            """
+            quoted = set(str(target).split(", ")) - {"none"}
+            return bool(quoted & set(str(check.actual).split(", ")))
+
         def admitted(group: list[list[ConstraintCheck]], targets: dict[str, Any]) -> int:
             """Count the instance types that these relaxed limits would let in.
 
@@ -651,9 +667,7 @@ class InstanceManager(ABC):
             total = 0
             for failed in group:
                 if all(
-                    # A constraint with no ordering is relaxed to accept exactly the
-                    # value quoted, so only instance types with that value are let in
-                    check.actual == targets[check.name]
+                    accepts(check, targets[check.name])
                     if check.prefer_larger is None
                     else (check.actual >= targets[check.name]) == bool(check.prefer_larger)
                     or check.actual == targets[check.name]

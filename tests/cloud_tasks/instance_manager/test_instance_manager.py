@@ -2,11 +2,12 @@
 
 import logging
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cloud_tasks.common.config import ProviderConfig
+from cloud_tasks.common.config import AWSConfig, ProviderConfig
+from cloud_tasks.instance_manager.aws import AWSEC2InstanceManager
 from cloud_tasks.instance_manager.instance_manager import (
     InstanceManager,
     InstancePricingResult,
@@ -865,17 +866,34 @@ class TestExplainInstanceTypeSelection:
         )
         assert lines == []
 
-    def test_boot_disk_relaxation_counts_only_types_with_the_quoted_support(
+    def test_boot_disk_relaxation_counts_types_supporting_any_quoted_type(
         self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
     ) -> None:
-        """Accepting one type's boot disks doesn't let in a type that supports others."""
-        lines = instance_manager.describe_constraint_relaxations(
-            instance_types, {"boot_disk_types": ["pd-extreme"]}
+        """Accepting the quoted boot disk types lets in every type that supports one of them."""
+        both = dict(
+            instance_types[1],
+            name="c4-mixed",
+            supported_boot_disk_types=["pd-balanced", "hd-balanced"],
         )
-        # Before, both instance types were counted, though c4 supports only hd-balanced
+        lines = instance_manager.describe_constraint_relaxations(
+            [*instance_types, both], {"boot_disk_types": ["pd-extreme"]}
+        )
+        # n2 and c4-mixed support pd-balanced; c4 supports only hd-balanced
         assert lines == [
-            "boot_disk_types would have to accept pd-standard, pd-balanced, and 1 instance "
+            "boot_disk_types would have to accept pd-standard, pd-balanced, and 2 instance "
             "type(s) would match"
+        ]
+
+    def test_architecture_relaxation_counts_only_the_quoted_architecture(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A single quoted value lets in only the types that have exactly that value."""
+        arm = dict(instance_types[0], name="arm-4", architecture="ARM64")
+        lines = instance_manager.describe_constraint_relaxations(
+            [instance_types[0], arm], {"architecture": "RISCV"}
+        )
+        assert lines == [
+            "architecture would have to accept X86_64, and 1 instance type(s) would match"
         ]
 
 
@@ -1237,3 +1255,27 @@ class TestBootDiskSizePerTask:
         # 8 vCPUs at 10 GB each is more than the 4 tasks at 10 GB each
         assert instance_manager._get_boot_disk_size(instance_info, constraints) == 80
         assert instance_manager._get_boot_disk_size(instance_info, {}) == 10
+
+
+@pytest.mark.asyncio
+async def test_aws_available_instance_types_without_constraints() -> None:
+    """The AWS catalogue can be listed with no constraints, as the no-match explanation does."""
+    page = {
+        "InstanceTypes": [
+            {
+                "InstanceType": "m8g.large",
+                "BareMetal": False,
+                "SupportedUsageClasses": ["on-demand", "spot"],
+                "VCpuInfo": {"DefaultVCpus": 2},
+                "ProcessorInfo": {"SupportedArchitectures": ["arm64"]},
+                "MemoryInfo": {"SizeInMiB": 8192},
+            }
+        ]
+    }
+    ec2 = MagicMock()
+    ec2.get_paginator.return_value.paginate.return_value = [page]
+    with patch("cloud_tasks.instance_manager.aws.boto3.client", return_value=ec2):
+        manager = AWSEC2InstanceManager(AWSConfig(region="us-west-2"))
+        instance_types = await manager.get_available_instance_types()
+
+    assert list(instance_types) == ["m8g.large"]

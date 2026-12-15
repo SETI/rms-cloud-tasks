@@ -347,7 +347,7 @@ class AWSEC2InstanceManager(InstanceManager):
         # Paginate through all instance types
         for page in paginator.paginate():
             for instance_type in page["InstanceTypes"]:
-                if constraints["instance_types"]:
+                if constraints.get("instance_types"):
                     match_ok = False
                     for type_filter in constraints["instance_types"]:
                         if re.match(type_filter, instance_type["InstanceType"]):
