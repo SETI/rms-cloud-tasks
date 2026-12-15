@@ -325,6 +325,8 @@ class AWSEC2InstanceManager(InstanceManager):
                 "name": instance type name
                 "processor_type": processor type
                 "performance_rank": performance rank of the instance type
+                "cpu_rank": the same rank, which min_cpu_rank and max_cpu_rank are
+                    compared with
                 "vcpu": number of vCPUs
                 "mem_gb": amount of RAM in GB
                 "local_ssd_gb": amount of local SSD storage in GB
@@ -390,6 +392,8 @@ class AWSEC2InstanceManager(InstanceManager):
                     "vcpu": instance_type["VCpuInfo"]["DefaultVCpus"],
                     "processor_type": processor_family,
                     "performance_rank": performance_rank,
+                    # The constraints min_cpu_rank and max_cpu_rank read cpu_rank
+                    "cpu_rank": performance_rank,
                     "architecture": instance_type["ProcessorInfo"]["SupportedArchitectures"][0],
                     "mem_gb": instance_type["MemoryInfo"]["SizeInMiB"] / 1024.0,
                     "boot_disk_gb": 0,  # Will fill in later

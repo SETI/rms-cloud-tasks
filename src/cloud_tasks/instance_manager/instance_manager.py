@@ -641,8 +641,10 @@ class InstanceManager(ABC):
         def accepts(check: ConstraintCheck, target: Any) -> bool:
             """Whether relaxing a constraint with no ordering to `target` lets a type in.
 
-            The constraint is relaxed to accept the values quoted, a comma-separated list
-            for boot_disk_types, so a type is let in if it has any one of them.
+            instance_types is relaxed to accept the quoted name as one more pattern, which
+            is matched as the constraint matches its patterns, so it can let in other types
+            whose names begin the same way. boot_disk_types is relaxed to accept the values
+            quoted, a comma-separated list, so a type is let in if it has any one of them.
 
             Parameters:
                 check: A constraint the instance type failed
@@ -651,6 +653,8 @@ class InstanceManager(ABC):
             Returns:
                 bool: True if the instance type would then meet the constraint.
             """
+            if check.name == "instance_types":
+                return re.match(str(target), str(check.actual)) is not None
             quoted = set(str(target).split(", ")) - {"none"}
             return bool(quoted & set(str(check.actual).split(", ")))
 
@@ -677,19 +681,21 @@ class InstanceManager(ABC):
             return total
 
         fewest = min(len(key) for key in failures)
-        # Prefer the alternatives that let in the most instance types
-        candidates = sorted(
-            (key for key in failures if len(key) == fewest),
-            key=lambda key: (-len(failures[key]), sorted(key)),
-        )[:limit]
-
-        lines = []
-        for key in candidates:
+        alternatives = []
+        for key in failures:
+            if len(key) != fewest:
+                continue
             group = failures[key]
             # Quote one instance type's numbers rather than the best of each constraint
             # separately, which can describe a machine that doesn't exist
             reference = {check.name: check for check in closest(group)}
             targets = {name: check.actual for name, check in reference.items()}
+            alternatives.append((admitted(group, targets), key, reference))
+        # Prefer the alternatives that let in the most instance types
+        alternatives.sort(key=lambda alternative: (-alternative[0], sorted(alternative[1])))
+
+        lines = []
+        for count, key, reference in alternatives[:limit]:
             parts = []
             for name in sorted(key):
                 check = reference[name]
@@ -703,7 +709,6 @@ class InstanceManager(ABC):
                     parts.append(
                         f"{name} would have to go up from {check.limit:g} to {check.actual:g}"
                     )
-            count = admitted(group, targets)
             lines.append(f"{' and '.join(parts)}, and {count} instance type(s) would match")
         return lines
 

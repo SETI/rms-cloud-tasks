@@ -710,6 +710,38 @@ class TestDescribeConstraintRelaxations:
         assert "2 instance type(s)" in lines[0]
         assert "min_cpu" in lines[1]
 
+    def test_orders_alternatives_by_the_types_they_admit(self, instance_manager, instance_types):
+        """Alternatives are ordered by how many types they admit, not how many fail them.
+
+        Three types fail only min_cpu, but relaxing it to the nearest one's 16 CPUs admits
+        that one alone; the two ARM types that fail only the architecture are both admitted.
+        """
+        x86 = [
+            dict(instance_types[0], name=f"x86-{vcpu}-{index}", vcpu=vcpu)
+            for index, vcpu in enumerate([16, 2, 2])
+        ]
+        arm = [
+            dict(instance_types[1], name=f"arm-{vcpu}", vcpu=vcpu, architecture="ARM64")
+            for vcpu in [32, 64]
+        ]
+        lines = instance_manager.describe_constraint_relaxations(
+            x86 + arm, {"architecture": "X86_64", "min_cpu": 32}
+        )
+        assert lines == [
+            "architecture would have to accept ARM64, and 2 instance type(s) would match",
+            "min_cpu would have to come down from 32 to 16, and 1 instance type(s) would match",
+        ]
+
+    def test_instance_types_relaxation_counts_every_type_the_pattern_matches(
+        self, instance_manager, instance_types
+    ):
+        """A quoted name becomes one more pattern, which matches as the constraint does."""
+        n2 = [dict(instance_types[0], name=name) for name in ["n2-standard-4", "n2-standard-48"]]
+        lines = instance_manager.describe_constraint_relaxations(n2, {"instance_types": ["^c4-"]})
+        assert lines == [
+            "instance_types would have to accept n2-standard-4, and 2 instance type(s) would match"
+        ]
+
     def test_equality_constraints_say_what_is_available(self, instance_manager, instance_types):
         """There is no "closer" architecture, so the report says what there is instead."""
         lines = instance_manager.describe_constraint_relaxations(
@@ -919,6 +951,14 @@ async def test_aws_available_instance_types_without_constraints() -> None:
         instance_types = await manager.get_available_instance_types()
 
     assert list(instance_types) == ["m8g.large"]
+    m8g = instance_types["m8g.large"]
+    # min_cpu_rank and max_cpu_rank read cpu_rank, which is the performance rank
+    assert m8g["cpu_rank"] == m8g["performance_rank"]
+    rank = m8g["cpu_rank"]
+    assert manager.describe_constraint_relaxations([m8g], {"min_cpu_rank": rank + 1}) == [
+        f"min_cpu_rank would have to come down from {rank + 1} to {rank}, and 1 instance "
+        "type(s) would match"
+    ]
 
 
 class TestZoneSelection:
