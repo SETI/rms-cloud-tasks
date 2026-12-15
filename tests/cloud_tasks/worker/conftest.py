@@ -12,6 +12,7 @@ parsing from environment.
 import json
 import os
 import pathlib
+import signal
 import sys
 import tempfile
 from collections.abc import Callable, Generator, Iterable
@@ -46,6 +47,22 @@ def _mock_worker_function(task_id: str, task_data: dict[str, Any], worker: Any) 
 def mock_worker_function() -> Callable[[str, dict[str, Any], Any], tuple[bool, str]]:
     """Fixture returning a callable that accepts (task_id, task_data, worker) and returns (bool, str)."""
     return _mock_worker_function
+
+
+@pytest.fixture(autouse=True)
+def restore_signal_handlers() -> Generator[None, None, None]:
+    """Put back the SIGINT and SIGTERM handlers after every worker test.
+
+    Constructing a Worker installs its own handlers, and running a task process's main
+    function in the test process changes them too. Without this, a later Ctrl-C would
+    reach a stale Worker instead of pytest.
+    """
+    saved = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield
+    finally:
+        for signum, handler in saved.items():
+            signal.signal(signum, handler)
 
 
 @pytest.fixture
