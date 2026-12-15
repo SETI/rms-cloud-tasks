@@ -18,6 +18,13 @@ WorkerFunction = Callable[[str, dict[str, Any], WorkerData], tuple[bool, str]]
 _BASE_ARGV = ["worker.py", "--provider", "AWS", "--job-id", "test-job"]
 
 
+@pytest.fixture(autouse=True)
+def no_ambient_log_file_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove any worker log file settings the environment running the tests has."""
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE", raising=False)
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL", raising=False)
+
+
 def _log_files(root: logging.Logger) -> list[tuple[str, int]]:
     """Return (path, level) of each log file cloud_tasks attached to the root logger.
 
@@ -91,7 +98,6 @@ def test_worker_without_a_log_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """With neither the argument nor the environment variable, no file is opened."""
-    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE", raising=False)
     monkeypatch.setattr(sys, "argv", _BASE_ARGV)
 
     worker = Worker(mock_worker_function)
