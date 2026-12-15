@@ -350,7 +350,7 @@ async def test_check_keepalives_aborts_when_no_instance_ever_heard(
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[_make_instance("instance-1"), _make_instance("instance-2")]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     # Both instances were first seen long ago and never sent a keep-alive
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
@@ -359,7 +359,7 @@ async def test_check_keepalives_aborts_when_no_instance_ever_heard(
 
     await orchestrator._check_keepalives()
 
-    orchestrator.terminate_all_instances.assert_awaited_once()
+    orchestrator._terminate_all_instances_locked.assert_awaited_once()
     assert orchestrator.keepalive_abort_reason is not None
     assert orchestrator._running is False
     orchestrator._instance_manager.terminate_instance.assert_not_awaited()
@@ -378,13 +378,13 @@ async def test_check_keepalives_waits_for_young_instances(
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[_make_instance("instance-1"), _make_instance("instance-2")]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     # instance-1 is overdue but instance-2 was just seen; nothing was ever heard
     orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
 
     await orchestrator._check_keepalives()
 
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     orchestrator._instance_manager.terminate_instance.assert_not_awaited()
     assert orchestrator.keepalive_abort_reason is None
     assert orchestrator._running is True
@@ -403,7 +403,7 @@ async def test_check_keepalives_terminates_startup_failure_when_others_alive(
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[_make_instance("instance-1"), _make_instance("instance-2")]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator.record_keepalive("instance-1")
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
@@ -412,7 +412,7 @@ async def test_check_keepalives_terminates_startup_failure_when_others_alive(
 
     await orchestrator._check_keepalives()
 
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
         "instance-2", "us-central1-a"
     )
@@ -431,14 +431,14 @@ async def test_check_keepalives_disabled_timeouts(orchestrator: Any) -> None:
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[_make_instance("instance-1")]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {"instance-1": time.time() - 100000}
     orchestrator.record_keepalive("instance-1")
     orchestrator._keepalive_last_heard["instance-1"] = time.time() - 100000
 
     await orchestrator._check_keepalives()
 
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     orchestrator._instance_manager.terminate_instance.assert_not_awaited()
     assert orchestrator._running is True
 
@@ -549,7 +549,7 @@ async def test_check_keepalives_replaces_a_wedged_starting_instance_without_abor
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[_make_instance("instance-1", state="starting")]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
 
     await orchestrator._check_keepalives()
@@ -557,7 +557,7 @@ async def test_check_keepalives_replaces_a_wedged_starting_instance_without_abor
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
         "instance-1", "us-central1-a"
     )
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     assert orchestrator.keepalive_abort_reason is None
     assert orchestrator._running is True
     assert "instance-1" in orchestrator._deleted_instances
@@ -604,7 +604,7 @@ async def test_check_keepalives_wedged_instance_does_not_hold_off_an_abort(
             _make_instance("instance-2", state="starting"),
         ]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
         "instance-2": time.time() - 700,
@@ -615,7 +615,7 @@ async def test_check_keepalives_wedged_instance_does_not_hold_off_an_abort(
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
         "instance-2", "us-central1-a"
     )
-    orchestrator.terminate_all_instances.assert_awaited_once()
+    orchestrator._terminate_all_instances_locked.assert_awaited_once()
     assert orchestrator.keepalive_abort_reason is not None
     assert "1 instance(s)" in orchestrator.keepalive_abort_reason
 
@@ -637,7 +637,7 @@ async def test_check_keepalives_running_instance_waits_while_another_is_young(
             _make_instance("instance-3", state="running"),
         ]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
         "instance-2": time.time() - 700,
@@ -649,7 +649,7 @@ async def test_check_keepalives_running_instance_waits_while_another_is_young(
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
         "instance-2", "us-central1-a"
     )
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     assert orchestrator.keepalive_abort_reason is None
 
 
@@ -679,7 +679,7 @@ async def test_check_keepalives_does_not_abort_over_a_replacement_started_meanwh
             ],
         ]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
         "instance-2": time.time() - 700,
@@ -690,7 +690,7 @@ async def test_check_keepalives_does_not_abort_over_a_replacement_started_meanwh
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
         "instance-2", "us-central1-a"
     )
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     assert orchestrator.keepalive_abort_reason is None
     assert orchestrator._running is True
 
@@ -711,7 +711,7 @@ async def test_check_keepalives_spares_an_instance_heard_from_meanwhile(
             _make_instance("instance-2", state="starting"),
         ]
     )
-    orchestrator.terminate_all_instances = AsyncMock()
+    orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
         "instance-2": time.time() - 700,
@@ -728,8 +728,124 @@ async def test_check_keepalives_spares_an_instance_heard_from_meanwhile(
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
         "instance-2", "us-central1-a"
     )
-    orchestrator.terminate_all_instances.assert_not_awaited()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
     assert orchestrator.keepalive_abort_reason is None
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_spares_a_wedged_candidate_heard_from_meanwhile(
+    orchestrator: Any,
+) -> None:
+    """A starting instance that boots while another is being terminated is not terminated."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[
+            _make_instance("instance-2", state="starting"),
+            _make_instance("instance-3", state="starting"),
+        ]
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {
+        "instance-2": time.time() - 700,
+        "instance-3": time.time() - 700,
+    }
+
+    async def terminate(instance_id: str, zone: str | None = None) -> None:
+        # instance-3's worker comes up while instance-2 is being terminated
+        orchestrator.record_keepalive("instance-3")
+
+    orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
+        "instance-2", "us-central1-a"
+    )
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_does_not_abort_over_an_instance_restarted_meanwhile(
+    orchestrator: Any,
+) -> None:
+    """An overdue instance restarted during an awaited termination has a fresh window."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        side_effect=[
+            [
+                _make_instance("instance-1", state="running"),
+                _make_instance("instance-2", state="starting"),
+            ],
+            [_make_instance("instance-1", state="starting")],
+        ]
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {
+        "instance-1": time.time() - 700,
+        "instance-2": time.time() - 700,
+    }
+
+    async def terminate(instance_id: str, zone: str | None = None) -> None:
+        # instance-1 is stopped and restarted meanwhile, which restarts its startup clock
+        orchestrator._keepalive_first_seen.pop("instance-1", None)
+
+    orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+    assert orchestrator._running is True
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_waits_for_an_instance_being_created(
+    orchestrator: Any,
+) -> None:
+    """An instance still being created when the abort is in view holds it off.
+
+    The scaling loop holds the creation lock while it creates instances, which are not
+    listed until it is done; the abort is decided after it finishes.
+    """
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    pool = [
+        _make_instance("instance-1", state="running"),
+        _make_instance("instance-2", state="starting"),
+    ]
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        side_effect=lambda *args, **kwargs: list(pool)
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {
+        "instance-1": time.time() - 700,
+        "instance-2": time.time() - 700,
+    }
+
+    async def create_instance() -> None:
+        async with orchestrator._instance_creation_lock:
+            await asyncio.sleep(0.05)
+            pool.append(_make_instance("instance-3", state="starting"))
+
+    creator = asyncio.create_task(create_instance())
+    await asyncio.sleep(0)  # The creator takes the lock first
+    await orchestrator._check_keepalives()
+    await creator
+
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+    assert orchestrator._running is True
 
 
 def _instance_table(orchestrator, instances) -> list[str]:
