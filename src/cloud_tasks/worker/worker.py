@@ -946,17 +946,27 @@ class Worker:
     _EVENT_TYPE_TASK_TIMED_OUT = "task_timed_out"
     _EVENT_TYPE_TASK_EXITED = "task_exited"
     _EVENT_TYPE_NON_FATAL_EXCEPTION = "non_fatal_exception"
+
+    #: How many times a timeout event is sent to the event queue before giving up, and
+    #: the wait in seconds before the second attempt, doubled before each later one
+    _TIMEOUT_EVENT_SEND_ATTEMPTS = 3
+    _EVENT_SEND_RETRY_DELAY = 1.0
     _EVENT_TYPE_FATAL_EXCEPTION = "fatal_exception"
     _EVENT_TYPE_SPOT_TERMINATION = "spot_termination"
     _EVENT_TYPE_KEEP_ALIVE = "keep_alive"
 
-    async def _log_event(self, event: dict[str, Any], *, queue_only: bool = False) -> None:
+    async def _log_event(
+        self, event: dict[str, Any], *, queue_only: bool = False, send_attempts: int = 1
+    ) -> None:
         """Log an event to the event log.
 
         Args:
             event: The event to log; must contain an "event_type" key.
             queue_only: If True, only send the event to the cloud-based event queue,
                 never to the local event log file.
+            send_attempts: How many times to try sending the event to the event queue.
+                The event is written to the local event log file once whatever the
+                number of attempts, and the last failure to send it is raised.
         """
         # Reorder so these fields are first in the diction to make the display nicer
         new_event = {
@@ -969,7 +979,21 @@ class Worker:
             self._event_logger_fp.write(json.dumps(new_event) + "\n")
             self._event_logger_fp.flush()
         if self._event_logger_queue:
-            await self._event_logger_queue.send_message(new_event)
+            delay = self._EVENT_SEND_RETRY_DELAY
+            for attempt in range(1, send_attempts + 1):
+                try:
+                    await self._event_logger_queue.send_message(new_event)
+                    break
+                except Exception as e:
+                    if attempt == send_attempts:
+                        raise
+                    logger.warning(
+                        f"Could not send a {event['event_type']} event (attempt {attempt} of "
+                        f"{send_attempts}): {e}; trying again in {delay:.0f} seconds",
+                        exc_info=True,
+                    )
+                    await asyncio.sleep(delay)
+                    delay *= 2
 
     async def _log_task_completed(
         self,
@@ -1016,7 +1040,11 @@ class Worker:
     async def _log_task_timed_out(
         self, task_id: str, *, retry: bool, runtime: float, peak_memory_gb: float | None = None
     ) -> None:
-        """Log a task timed out event."""
+        """Log a task timed out event.
+
+        The send to the event queue is tried several times, since a task whose timeout
+        is never reported has to be run again for the job to learn its outcome.
+        """
         await self._log_event(
             {
                 "event_type": self._EVENT_TYPE_TASK_TIMED_OUT,
@@ -1024,7 +1052,8 @@ class Worker:
                 "retry": retry,
                 "elapsed_time": runtime,
                 "peak_memory_gb": peak_memory_gb,
-            }
+            },
+            send_attempts=self._TIMEOUT_EVENT_SEND_ATTEMPTS,
         )
 
     async def _log_task_exited(
@@ -1763,9 +1792,10 @@ class Worker:
                         )
 
                     # Mark task as failed in the queue. A task whose timeout could not be
-                    # reported goes back on the queue even if timeouts are not retried:
-                    # acknowledging it would leave the job without any outcome for it, and
-                    # `cloud_tasks run` waiting for one. Run again, it reports one.
+                    # reported, even after several attempts to send the event, goes back on
+                    # the queue even if timeouts are not retried: acknowledging it would
+                    # leave the job without any outcome for it, and `cloud_tasks run`
+                    # waiting for one. Run again, it reports one.
                     try:
                         if self._data.retry_on_timeout or not timeout_reported:
                             self._num_tasks_retried += 1

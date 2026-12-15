@@ -397,3 +397,59 @@ async def test_event_logging_queue_error(mock_worker_function, caplog):
                     assert "Error initializing event log queue" in caplog.text
                 finally:
                     worker._running = False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failures", "delivered"),
+    [(0, True), (2, True), (3, False)],
+    ids=["first-try", "third-try", "never"],
+)
+async def test_timeout_event_send_is_retried(
+    mock_worker_function: Any, tmp_path: Any, failures: int, delivered: bool
+) -> None:
+    """A timeout event is sent up to three times but written to the event file once.
+
+    The waits between attempts double, and the last failure is raised.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    event_log_file = tmp_path / "events.log"
+    worker._event_logger_queue = AsyncMock()
+    worker._event_logger_queue.send_message.side_effect = [
+        RuntimeError(f"queue is down {n}") for n in range(failures)
+    ] + [None]
+
+    with (
+        open(event_log_file, "w") as fp,
+        patch("cloud_tasks.worker.worker.asyncio.sleep", new=AsyncMock()) as mock_sleep,
+    ):
+        worker._event_logger_fp = fp
+        if delivered:
+            await worker._log_task_timed_out("task-1", retry=False, runtime=5.0)
+        else:
+            with pytest.raises(RuntimeError, match="queue is down 2"):
+                await worker._log_task_timed_out("task-1", retry=False, runtime=5.0)
+
+    events = [json.loads(line) for line in event_log_file.read_text().splitlines()]
+    assert [(e["event_type"], e["task_id"], e["retry"]) for e in events] == [
+        ("task_timed_out", "task-1", False)
+    ]
+    assert worker._event_logger_queue.send_message.await_count == min(failures + 1, 3)
+    sent = [c.args[0] for c in worker._event_logger_queue.send_message.await_args_list]
+    assert all(message == events[0] for message in sent)
+    assert [c.args[0] for c in mock_sleep.await_args_list] == [1.0, 2.0][: min(failures, 2)]
+
+
+@pytest.mark.asyncio
+async def test_other_events_are_sent_once(mock_worker_function: Any) -> None:
+    """Events other than timeouts are not resent; the failure is raised at once."""
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._event_logger_queue = AsyncMock()
+    worker._event_logger_queue.send_message.side_effect = RuntimeError("queue is down")
+
+    with pytest.raises(RuntimeError, match="queue is down"):
+        await worker._log_task_completed("task-1", retry=False, elapsed_time=1.0, result="ok")
+
+    assert worker._event_logger_queue.send_message.await_count == 1
