@@ -1406,12 +1406,16 @@ async def test_wait_for_shutdown_waiting_branch(caplog, mock_task_factory_empty)
 
 
 @pytest.mark.asyncio
-async def test_monitor_process_runtimes_survives_a_failed_timeout_event(mock_worker_function):
-    """A timeout event that can't be sent still leaves the task retried and the monitor running.
+@pytest.mark.parametrize("retry_on_timeout", [True, False])
+async def test_monitor_process_runtimes_survives_a_failed_timeout_event(
+    mock_worker_function, retry_on_timeout
+):
+    """A timeout event that can't be sent leaves the task retried and the monitor running.
 
     The event is sent after the process is killed, so that its peak memory is known. A
-    delivery failure there must not skip the retry, or leave the dead process to be
-    reported later as one that exited by itself.
+    delivery failure there must not leave the dead process to be reported later as one
+    that exited by itself. Nor may the task be acknowledged when timeouts aren't retried:
+    with no event, the job would never learn its outcome, so it goes back on the queue.
     """
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
         with (
@@ -1423,7 +1427,7 @@ async def test_monitor_process_runtimes_survives_a_failed_timeout_event(mock_wor
             worker = Worker(mock_worker_function)
             worker._running = True
             worker._data.max_runtime = 0.2
-            worker._data.retry_on_timeout = True
+            worker._data.retry_on_timeout = retry_on_timeout
             mock_process = MagicMock()
             mock_process.pid = 123
             mock_process.is_alive.return_value = False
@@ -1443,6 +1447,7 @@ async def test_monitor_process_runtimes_survives_a_failed_timeout_event(mock_wor
                 await worker._monitor_process_runtimes()
 
             mock_queue.retry_task.assert_called_once_with("ack1")
+            mock_queue.acknowledge_task.assert_not_called()
             assert len(worker._processes) == 0
             errors = [str(c) for c in mock_logger.error.call_args_list]
             assert any(
