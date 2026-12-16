@@ -1014,10 +1014,16 @@ async def test_check_keepalives_keeps_a_reset_made_during_a_termination(
     orchestrator._startup_failures_wedged = 1
     orchestrator._startup_failures_silent = 1
     orchestrator._instance_manager.list_running_instances = AsyncMock(
-        return_value=[_make_instance("instance-1", state=state)]
+        return_value=[
+            _make_instance("instance-1", state=state),
+            _make_instance("instance-2", state="running"),
+        ]
     )
     orchestrator._terminate_all_instances_locked = AsyncMock()
-    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+    orchestrator._keepalive_first_seen = {
+        "instance-1": time.time() - 700,
+        "instance-2": time.time(),
+    }
 
     async def terminate(instance_id: str, zone: str | None = None) -> None:
         # Another instance's worker comes up while instance-1 is being terminated
@@ -1038,7 +1044,10 @@ async def test_startup_failure_abort_rechecks_the_count_under_the_lock(
     orchestrator: Any,
 ) -> None:
     """A first keep-alive that arrives while the abort waits for the lock prevents it."""
+    import time
+
     orchestrator._keepalive_max_startup_failures = 2
+    orchestrator._keepalive_first_seen = {"instance-3": time.time()}
     orchestrator._running = True
     orchestrator._startup_failures_wedged = 2
     orchestrator._terminate_all_instances_locked = AsyncMock()
@@ -1080,12 +1089,14 @@ async def test_check_keepalives_counts_only_terminations_after_a_reset(
         return_value=[
             _make_instance("instance-1", state=state),
             _make_instance("instance-2", state=state),
+            _make_instance("instance-3", state="running"),
         ]
     )
     orchestrator._terminate_all_instances_locked = AsyncMock()
     orchestrator._keepalive_first_seen = {
         "instance-1": time.time() - 700,
         "instance-2": time.time() - 700,
+        "instance-3": time.time(),
     }
 
     async def terminate(instance_id: str, zone: str | None = None) -> None:
@@ -1177,7 +1188,9 @@ async def test_check_keepalives_retries_an_abort_whose_cleanup_failed(
     assert orchestrator._running is True
 
     # Another instance's worker comes up before the next check, resetting the count
+    orchestrator._keepalive_first_seen["instance-2"] = time.time()
     orchestrator.record_keepalive("instance-2")
+    assert orchestrator._startup_failures_wedged == 0
     await orchestrator._check_keepalives()
 
     assert orchestrator._terminate_all_instances_locked.await_count == 2
@@ -1186,6 +1199,9 @@ async def test_check_keepalives_retries_an_abort_whose_cleanup_failed(
 
 def test_first_keepalive_resets_the_startup_failure_count(orchestrator: Any) -> None:
     """An instance's first keep-alive clears the count; later ones from it don't matter."""
+    import time
+
+    orchestrator._keepalive_first_seen = {"instance-1": time.time(), "instance-2": time.time()}
     orchestrator.record_keepalive("instance-1")
     orchestrator._startup_failures_wedged = 2
     orchestrator._startup_failures_silent = 3
@@ -1197,6 +1213,88 @@ def test_first_keepalive_resets_the_startup_failure_count(orchestrator: Any) -> 
     orchestrator.record_keepalive("instance-2")
     assert orchestrator._startup_failures_wedged == 0
     assert orchestrator._startup_failures_silent == 0
+
+
+@pytest.mark.asyncio
+async def test_keepalive_from_an_unlisted_id_does_not_reset_the_count(orchestrator: Any) -> None:
+    """A keep-alive whose ID matches no instance of the job is not a successful startup.
+
+    A worker that could not look up its instance ID reports its hostname instead. Its
+    tracking is dropped at every check, since nothing by that name is listed, so each of
+    its keep-alives would otherwise look like a first one and reset the count.
+    """
+    import time
+
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="running")]
+    )
+    orchestrator._keepalive_first_seen = {"instance-1": time.time()}
+    orchestrator._startup_failures_silent = 2
+
+    for _ in range(2):
+        orchestrator.record_keepalive("ip-10-0-0-1")
+        await orchestrator._check_keepalives()
+
+    assert orchestrator._startup_failures_silent == 2
+
+
+@pytest.mark.asyncio
+async def test_keepalive_before_an_instance_is_listed_counts_once_it_is(orchestrator: Any) -> None:
+    """A first keep-alive that arrives before its instance is listed is credited later.
+
+    A new or restarted instance can send it before the next check lists the instance.
+    """
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="running")]
+    )
+    orchestrator._startup_failures_silent = 2
+
+    orchestrator.record_keepalive("instance-1")
+    assert orchestrator._startup_failures_silent == 2
+
+    await orchestrator._check_keepalives()
+    assert orchestrator._startup_failures_silent == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("deletion_fails", "expected"), [(False, 2), (True, 0)], ids=["deleted", "deletion-failed"]
+)
+async def test_keepalive_from_an_instance_being_deleted_counts_only_if_it_stays(
+    orchestrator: Any, deletion_fails: bool, expected: int
+) -> None:
+    """An overdue instance's own first keep-alive during its deletion is not a success.
+
+    The instance is gone once the deletion completes, so it is still a startup failure,
+    and the count of failures in a row keeps growing. If the deletion fails, the instance
+    is still there and did start, which resets the count.
+    """
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._keepalive_ever_heard = True
+    orchestrator._startup_failures_silent = 1
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="running")]
+    )
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+
+    async def terminate(instance_id: str, zone: str | None = None) -> None:
+        # The overdue instance's worker comes up just as it is being deleted
+        orchestrator.record_keepalive("instance-1")
+        if deletion_fails:
+            raise RuntimeError("provider error")
+
+    orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
+
+    await orchestrator._check_keepalives()
+
+    assert orchestrator._startup_failures_silent == expected
+    assert orchestrator._startup_terminations_pending == set()
 
 
 @pytest.mark.parametrize(

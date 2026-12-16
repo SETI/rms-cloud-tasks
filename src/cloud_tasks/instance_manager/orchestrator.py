@@ -187,6 +187,9 @@ class InstanceOrchestrator:
         # would have the pool replaced forever, an instance at a time.
         self._startup_failures_wedged = 0
         self._startup_failures_silent = 0
+        # Instances being terminated for failing to start, whose keep-alives don't count
+        # as a successful startup unless the termination fails
+        self._startup_terminations_pending: set[str] = set()
         # The most running or starting instances the keep-alive monitor has seen at once
         self._largest_pool_seen = 0
         # Instances this orchestrator has terminated. A worker can send a keep-alive
@@ -390,10 +393,15 @@ class InstanceOrchestrator:
             return
         if instance_id not in self._keepalive_last_heard:
             self._logger.info(f"Received first keep-alive event from instance '{instance_id}'")
-            # An instance has started successfully, so the startup failures before it were
-            # not every new instance failing
-            self._startup_failures_wedged = 0
-            self._startup_failures_silent = 0
+            # Only an instance listed for this job counts as starting successfully: a worker
+            # can report an ID that matches none, such as a hostname when it could not look
+            # up its instance ID, and every keep-alive from it would look like a first one.
+            # One not listed yet is counted when it is (see _check_keepalives).
+            if (
+                instance_id in self._keepalive_first_seen
+                and instance_id not in self._startup_terminations_pending
+            ):
+                self._reset_startup_failures()
         self._logger.debug(f"Keep-alive from instance '{instance_id}' (sent at {timestamp})")
         self._keepalive_last_heard[instance_id] = time.time()
         self._keepalive_ever_heard = True
@@ -849,6 +857,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         for instance_id, instance in active.items():
             if instance_id not in self._keepalive_first_seen:
                 self._keepalive_first_seen[instance_id] = now
+                if instance_id in self._keepalive_last_heard:
+                    # Its first keep-alive came before it was listed, or since it was
+                    # restarted; now it is known to be one of this job's instances
+                    self._reset_startup_failures()
 
             last_heard = self._keepalive_last_heard.get(instance_id)
             if last_heard is None:
@@ -972,6 +984,14 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 "to abort the job"
             )
 
+    def _reset_startup_failures(self) -> None:
+        """Clear the count of startup failures, since an instance has started successfully.
+
+        The startup failures before it were then not every new instance failing.
+        """
+        self._startup_failures_wedged = 0
+        self._startup_failures_silent = 0
+
     def _max_startup_failures(self) -> int:
         """The most startup failures in a row before the job is aborted; 0 for no limit.
 
@@ -1065,9 +1085,20 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             # Each termination runs as its own task, and other work queued first may run
             # before it: the instance may have sent its first keep-alive, or been
             # restarted with a fresh startup window, since it was found overdue
-            if not self._still_awaiting_first_keepalive(instance["id"]):
+            instance_id = instance["id"]
+            if not self._still_awaiting_first_keepalive(instance_id):
                 return
-            if not await self._terminate_keepalive_instance(instance):
+            # A first keep-alive that arrives while it is deleted is not a successful
+            # startup, since the instance is gone once the deletion completes
+            self._startup_terminations_pending.add(instance_id)
+            try:
+                terminated = await self._terminate_keepalive_instance(instance)
+            finally:
+                self._startup_terminations_pending.discard(instance_id)
+            if not terminated:
+                if instance_id in self._keepalive_last_heard:
+                    # It is still there, and it did start after all
+                    self._reset_startup_failures()
                 return
             # Counted as this termination completes, not with the others once all are
             # done: a first keep-alive that arrived before now reset the count, and a

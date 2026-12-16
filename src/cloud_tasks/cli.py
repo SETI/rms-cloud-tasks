@@ -1332,6 +1332,8 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
         # Track if we should stop
         job_complete = False
         interrupted = False
+        # Whether the user chose to leave the instances running when interrupted
+        leave_instances = False
         stop_signal = asyncio.Event()
 
         async def monitor_events_wrapper() -> None:
@@ -1435,6 +1437,7 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
                 logger.info("Use --continue to resume the job on new instances")
             elif choice == "L":
                 logger.info("Leaving instances running. Use --continue to resume.")
+                leave_instances = True
                 await orchestrator.stop(terminate_instances=False)
                 logger.info(f"Database saved to: {db_file}")
             elif choice == "C":
@@ -1449,6 +1452,7 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     # If interrupted again, default to leaving instances running
                     logger.info("Received second interrupt. Leaving instances running.")
+                    leave_instances = True
                     await orchestrator.stop(terminate_instances=False)
                     logger.info(f"Database saved to: {db_file}")
             else:
@@ -1482,10 +1486,11 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
         # If the orchestrator aborted the job (its instances kept failing to start), it
         # has normally terminated the instances already. Its cleanup can have failed and
         # be waiting to be retried, though, when the job finished or was interrupted, so
-        # terminate whatever is left; once the abort has cleaned up there is nothing.
+        # terminate whatever is left, unless the user chose to leave the instances running;
+        # once the abort has cleaned up there is nothing.
         if orchestrator.keepalive_abort_reason is not None:
             logger.error(f"Job aborted: {orchestrator.keepalive_abort_reason}")
-            await orchestrator.stop(terminate_instances=True)
+            await orchestrator.stop(terminate_instances=not leave_instances)
             sys.exit(1)
 
         # If job completed normally, clean up
