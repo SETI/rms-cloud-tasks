@@ -1832,6 +1832,10 @@ class Worker:
             processes_to_delete = []
             async with self._process_ops_semaphore:
                 for worker_id, process_data in self._processes.items():
+                    if "reported" in process_data:
+                        # The task finished and reported its result, which is waiting to
+                        # be handled again after its event could not be sent
+                        continue
                     start_time = process_data["start_time"]
                     p = process_data["process"]
                     task = process_data["task"]

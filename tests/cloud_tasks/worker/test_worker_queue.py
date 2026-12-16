@@ -300,7 +300,7 @@ async def test_feed_tasks_to_workers_returns_tasks_received_during_a_notice(even
     mock_queue.receive_tasks = AsyncMock(side_effect=receive_tasks)
     worker._task_queue = mock_queue
     with patch("asyncio.sleep", side_effect=BreakLoopError("Break loop")):
-        with pytest.raises(BreakLoopError):
+        with pytest.raises(BreakLoopError, match="^Break loop$"):
             await worker._feed_tasks_to_workers()
 
     assert worker._processes == {}
@@ -335,7 +335,7 @@ async def test_feed_tasks_to_workers_returns_a_task_when_a_notice_comes_during_i
     holder = asyncio.create_task(hold_semaphore())
     await real_sleep(0)  # The holder takes the semaphore first
     with patch("asyncio.sleep", side_effect=BreakLoopError("Break loop")):
-        with pytest.raises(BreakLoopError):
+        with pytest.raises(BreakLoopError, match="^Break loop$"):
             await worker._feed_tasks_to_workers()
     await holder
 
@@ -366,7 +366,7 @@ async def test_feed_tasks_to_workers_leaves_local_tasks_unstarted_during_a_notic
     worker._task_queue = mock_queue
     caplog.set_level(logging.INFO)
     with patch("asyncio.sleep", side_effect=BreakLoopError("Break loop")):
-        with pytest.raises(BreakLoopError):
+        with pytest.raises(BreakLoopError, match="^Break loop$"):
             await worker._feed_tasks_to_workers()
 
     assert worker._processes == {}

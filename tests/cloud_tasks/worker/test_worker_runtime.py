@@ -961,6 +961,45 @@ async def test_monitor_process_runtimes(mock_worker_function, retry_on_timeout):
 
 
 @pytest.mark.asyncio
+async def test_monitor_process_runtimes_spares_a_reported_result(mock_worker_function) -> None:
+    """A task past max_runtime whose result is waiting to be handled is not timed out.
+
+    Its result was kept after sending its event failed; timing it out would report and
+    settle the task as timed out and throw the result away.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        with patch("asyncio.sleep") as mock_sleep:
+            mock_sleep.side_effect = _monitor_sleep(real_poll_sleep=True)
+
+            worker = Worker(mock_worker_function)
+            worker._running = True
+            worker._data.max_runtime = 1
+            mock_process = MagicMock()
+            mock_process.is_alive.return_value = False
+            worker._processes = {
+                123: {
+                    "worker_id": 123,
+                    "process": mock_process,
+                    "start_time": time.time() - 5.0,
+                    "task": {"task_id": "task-1", "ack_id": "ack1"},
+                    "reported": (False, "done"),
+                }
+            }
+            worker._log_task_timed_out = AsyncMock()  # type: ignore[method-assign]
+            mock_queue = AsyncMock()
+            worker._task_queue = mock_queue
+
+            with pytest.raises(Exception, match="Test complete"):
+                await worker._monitor_process_runtimes()
+
+            assert 123 in worker._processes
+            mock_process.terminate.assert_not_called()
+            worker._log_task_timed_out.assert_not_called()
+            mock_queue.acknowledge_task.assert_not_called()
+            mock_queue.retry_task.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_monitor_process_runtimes_no_termination(mock_worker_function, caplog) -> None:
     """Test _monitor_process_runtimes when process does not exit after terminate (SIGTERM) and must be killed (SIGKILL)."""
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
