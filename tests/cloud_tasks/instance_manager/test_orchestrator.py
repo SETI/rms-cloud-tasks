@@ -1197,6 +1197,42 @@ async def test_check_keepalives_retries_an_abort_whose_cleanup_failed(
     assert orchestrator._running is False
 
 
+@pytest.mark.asyncio
+async def test_startup_failure_abort_credits_an_instance_created_while_it_waited(
+    orchestrator: Any,
+) -> None:
+    """An instance created while the abort waits for the lock, and heard from, prevents it.
+
+    It was not listed when its first keep-alive arrived, so that keep-alive could not
+    reset the count then; the abort lists the pool before deciding.
+    """
+    orchestrator._keepalive_max_startup_failures = 2
+    orchestrator._running = True
+    orchestrator._startup_failures_wedged = 2
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    pool: list[dict[str, Any]] = []
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        side_effect=lambda *args, **kwargs: list(pool)
+    )
+
+    async def create_instance() -> None:
+        async with orchestrator._instance_creation_lock:
+            await asyncio.sleep(0.05)
+            pool.append(_make_instance("instance-3", state="running"))
+            # The new instance's worker comes up before creation releases the lock
+            orchestrator.record_keepalive("instance-3")
+
+    creator = asyncio.create_task(create_instance())
+    await asyncio.sleep(0)  # The creator takes the lock first
+    aborted = await orchestrator._abort_if_too_many_startup_failures()
+    await creator
+
+    assert aborted is False
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+    assert orchestrator._startup_failures_wedged == 0
+
+
 def test_first_keepalive_resets_the_startup_failure_count(orchestrator: Any) -> None:
     """An instance's first keep-alive clears the count; later ones from it don't matter."""
     import time

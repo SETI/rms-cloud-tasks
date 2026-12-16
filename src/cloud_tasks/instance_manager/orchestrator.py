@@ -855,12 +855,7 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
 
         startup_overdue = []
         for instance_id, instance in active.items():
-            if instance_id not in self._keepalive_first_seen:
-                self._keepalive_first_seen[instance_id] = now
-                if instance_id in self._keepalive_last_heard:
-                    # Its first keep-alive came before it was listed, or since it was
-                    # restarted; now it is known to be one of this job's instances
-                    self._reset_startup_failures()
+            self._track_listed_instance(instance_id, now)
 
             last_heard = self._keepalive_last_heard.get(instance_id)
             if last_heard is None:
@@ -984,6 +979,26 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 "to abort the job"
             )
 
+    def _track_listed_instance(self, instance_id: str, now: float) -> None:
+        """Start the startup clock of an instance the provider lists as active.
+
+        If it was already being tracked, nothing changes. If its first keep-alive came
+        before it was listed, or since it was restarted, it is now known to be one of
+        this job's instances, and has started successfully.
+
+        Parameters:
+            instance_id: The ID of a running or starting instance of this job.
+            now: The time to start its startup clock at.
+        """
+        if instance_id in self._keepalive_first_seen:
+            return
+        self._keepalive_first_seen[instance_id] = now
+        if (
+            instance_id in self._keepalive_last_heard
+            and instance_id not in self._startup_terminations_pending
+        ):
+            self._reset_startup_failures()
+
     def _reset_startup_failures(self) -> None:
         """Clear the count of startup failures, since an instance has started successfully.
 
@@ -1028,7 +1043,13 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             return False
         async with self._instance_creation_lock:
             # An instance may have sent its first keep-alive while this waited for the
-            # lock, which resets the count
+            # lock, which resets the count. One that was being created meanwhile is not
+            # tracked yet, which leaves its first keep-alive waiting for a check to list
+            # it; list the pool now, when no instance can be created, and credit it.
+            now = time.time()
+            for instance in await self.list_job_instances():
+                if instance["state"] in ("running", "starting"):
+                    self._track_listed_instance(instance["id"], now)
             if not self._too_many_startup_failures():
                 return False
             failures = self._startup_failures_wedged + self._startup_failures_silent
