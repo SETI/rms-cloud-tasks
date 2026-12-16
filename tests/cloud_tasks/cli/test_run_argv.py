@@ -1206,7 +1206,7 @@ def test_log_task_stats_reports_peak_memory(
     task_db.close()
 
     lines = [record.getMessage() for record in caplog.records]
-    start = lines.index("  Peak memory statistics (3 task(s)):")
+    start = lines.index("  Peak memory statistics:")
     assert lines[start + 1 : start + 6] == [
         "    Range:  0.500 to 4.000 GB (largest: task t3)",
         "    Mean:   2.000 +/- 1.472 GB",

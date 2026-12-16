@@ -1715,7 +1715,7 @@ def log_task_stats(
 
     memory = stats.get("memory_stats")
     if memory:
-        logger.info(f"  Peak memory statistics ({memory['count']} task(s)):")
+        logger.info("  Peak memory statistics:")
         logger.info(
             f"    Range:  {memory['min']:.3f} to {memory['max']:.3f} GB "
             f"(largest: task {memory['max_task_id']})"
