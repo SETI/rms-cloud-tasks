@@ -1086,7 +1086,9 @@ def test_runconfig_keepalive_fields() -> None:
     assert RunConfig().keepalive_max_startup_failures is None
     assert RunConfig(keepalive_max_startup_failures=0).keepalive_max_startup_failures == 0
     assert RunConfig(keepalive_max_startup_failures=7).keepalive_max_startup_failures == 7
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError, match=r"keepalive_max_startup_failures\n.*greater than or equal to 0"
+    ):
         RunConfig(keepalive_max_startup_failures=-1)
 
 

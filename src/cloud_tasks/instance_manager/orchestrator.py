@@ -875,9 +875,12 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 "it is wedged and terminating it"
             )
             del active[instance["id"]]
-        self._startup_failures_wedged += await self._terminate_keepalive_instances(
+        # Counted once the terminations are done: a first keep-alive that arrives
+        # meanwhile resets the count, and reading it first would undo that
+        terminated = await self._terminate_keepalive_instances(
             [instance for instance, _ in wedged_now]
         )
+        self._startup_failures_wedged += terminated
         if await self._abort_if_too_many_startup_failures():
             return
         # The terminations above were awaited, and an instance may have sent its first
@@ -903,9 +906,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                     f"(limit {self._keepalive_startup_timeout:.0f}); "
                     "assuming it failed to start and terminating it"
                 )
-            self._startup_failures_silent += await self._terminate_keepalive_instances(
+            terminated = await self._terminate_keepalive_instances(
                 [instance for instance, _ in startup_overdue]
             )
+            self._startup_failures_silent += terminated
             await self._abort_if_too_many_startup_failures()
             return
 
@@ -979,17 +983,31 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             self._DEFAULT_MAX_STARTUP_FAILURES_PER_INSTANCE * self._largest_pool_seen,
         )
 
+    def _too_many_startup_failures(self) -> bool:
+        """Whether as many instances in a row as the limit allows have failed to start.
+
+        Returns:
+            bool: True if there is a limit and the count of failures has reached it.
+        """
+        limit = self._max_startup_failures()
+        failures = self._startup_failures_wedged + self._startup_failures_silent
+        return limit > 0 and failures >= limit
+
     async def _abort_if_too_many_startup_failures(self) -> bool:
         """Abort the job if too many instances in a row have failed to start.
 
         Returns:
             bool: True if the job was aborted.
         """
-        failures = self._startup_failures_wedged + self._startup_failures_silent
-        limit = self._max_startup_failures()
-        if limit == 0 or failures < limit:
+        if not self._too_many_startup_failures():
             return False
         async with self._instance_creation_lock:
+            # An instance may have sent its first keep-alive while this waited for the
+            # lock, which resets the count
+            if not self._too_many_startup_failures():
+                return False
+            failures = self._startup_failures_wedged + self._startup_failures_silent
+            limit = self._max_startup_failures()
             await self._abort_job_locked(
                 f"{failures} instance(s) in a row failed to start with no instance starting "
                 f"successfully in between: {self._startup_failures_wedged} never left the "
