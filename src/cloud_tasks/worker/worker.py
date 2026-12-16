@@ -1372,16 +1372,18 @@ class Worker:
                     # Whether to retry an exited task is decided when its exit is seen. A
                     # shutdown signal or termination notice that arrives while the events
                     # below are sent describes the tasks running then, not one that had
-                    # already exited on its own.
+                    # already exited on its own. The decision is kept with the process, so
+                    # that if sending its event fails and the exit is handled again on a
+                    # later pass, it is not decided again under a notice that came since.
                     exited_processes = {}
                     for worker_id, process_data in self._processes.items():
                         p = process_data["process"]
                         if not p.is_alive():
                             logger.debug(f"Worker #{worker_id} (PID {p.pid}) has exited")
-                            exited_processes[worker_id] = (
-                                process_data,
-                                self._data.retry_on_exit,
+                            retry = process_data.setdefault(
+                                "retry_on_exit", self._data.retry_on_exit
                             )
+                            exited_processes[worker_id] = (process_data, retry)
 
                     # Now go through the result queue
                     while not self._result_queue.empty():
@@ -1732,6 +1734,19 @@ class Worker:
 
                 if tasks:
                     for task in tasks:
+                        if (
+                            self._data.received_shutdown_request
+                            or self._data.received_termination_notice
+                        ):
+                            # The notice or signal came while these were being received.
+                            # Give them back for a worker that is staying, rather than
+                            # start them here or hold them until they time out.
+                            logger.info(
+                                f"Returning task {task['task_id']} to the queue unstarted, "
+                                "since the worker is shutting down"
+                            )
+                            await self._queue_retry_task_with_logging(task)
+                            continue
                         if self._task_skip_count is not None and self._task_skip_count > 0:
                             self._task_skip_count -= 1
                             logger.debug(f"Skipping task {task['task_id']}")

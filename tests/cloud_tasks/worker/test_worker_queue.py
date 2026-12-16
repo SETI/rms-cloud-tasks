@@ -5,7 +5,7 @@ import os
 import sys
 import tempfile
 from collections.abc import Generator
-from typing import NoReturn
+from typing import Any, NoReturn
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -273,6 +273,37 @@ async def test_queue_retry_task_with_logging_error(
         mock_queue.retry_task.assert_called_once_with("test-ack")
         assert "Queue error" in caplog.text
         assert any(rec.levelname == "ERROR" for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["termination_event", "shutdown_event"])
+async def test_feed_tasks_to_workers_returns_tasks_received_during_a_notice(event: str) -> None:
+    """Tasks received while a notice or shutdown signal arrives are given back, not started.
+
+    The instance is going away, so a worker that is staying should run them.
+    """
+    with patch.object(sys, "argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(lambda tid, data, w: (False, "done"))
+    worker._running = True
+    worker._data.num_simultaneous_tasks = 2
+    mock_queue = AsyncMock()
+
+    async def receive_tasks(max_count: int) -> list[dict[str, Any]]:
+        # The notice arrives while the receive is in progress
+        getattr(worker._data, event).set()
+        return [
+            {"task_id": "t1", "data": {}, "ack_id": "ack-1"},
+            {"task_id": "t2", "data": {}, "ack_id": "ack-2"},
+        ]
+
+    mock_queue.receive_tasks = AsyncMock(side_effect=receive_tasks)
+    worker._task_queue = mock_queue
+    with patch("asyncio.sleep", side_effect=BreakLoopError("Break loop")):
+        with pytest.raises(BreakLoopError):
+            await worker._feed_tasks_to_workers()
+
+    assert worker._processes == {}
+    assert [c.args for c in mock_queue.retry_task.call_args_list] == [("ack-1",), ("ack-2",)]
 
 
 @pytest.mark.asyncio

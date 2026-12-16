@@ -339,7 +339,8 @@ minutes), the worker:
 - logs a warning and sends a ``spot_termination`` event (see :ref:`worker_logging_events`);
 - sets :attr:`~cloud_tasks.worker.WorkerData.received_termination_notice` for every task
   process; and
-- stops starting new tasks.
+- stops starting new tasks, and returns any it was receiving from the queue at the time
+  so that another worker can run them.
 
 Tasks that are still running when the instance goes are not acknowledged, so their queue
 messages become visible again and another worker runs them. That includes a task whose
