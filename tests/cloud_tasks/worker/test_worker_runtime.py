@@ -5,13 +5,14 @@ import logging
 import signal
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from queue import Empty
 from typing import Any, NoReturn
-from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 
+from cloud_tasks.worker import worker as worker_module
 from cloud_tasks.worker.worker import Worker, WorkerData
 
 
@@ -510,6 +511,72 @@ async def test_check_termination_loop(mock_worker_function: Any) -> None:
             mock_sleep.assert_called_once_with(5)
 
 
+def _process_exiting_on(signal_name: str, events: list[str]) -> MagicMock:
+    """Build a mock task process that exits only after the named method is called.
+
+    terminate() and kill() are recorded in `events`. Once the named one has been called,
+    the first look at exitcode still finds the process running, so the worker has to
+    poll again, and the second finds it gone and records "exited".
+
+    Parameters:
+        signal_name: "terminate" or "kill", whichever makes the process exit.
+        events: The list to record calls and the exit in.
+
+    Returns:
+        The mock process.
+    """
+    process = MagicMock()
+    process.pid = 123
+    state: dict[str, Any] = {"signalled": False, "polls": 0, "exitcode": None}
+
+    def send(name: str) -> None:
+        events.append(name)
+        if name == signal_name:
+            state["signalled"] = True
+
+    def exitcode() -> int | None:
+        if state["exitcode"] is None and state["signalled"]:
+            state["polls"] += 1
+            if state["polls"] == 2:
+                state["exitcode"] = -signal.SIGKILL
+                events.append("exited")
+        return state["exitcode"]
+
+    process.terminate.side_effect = lambda: send("terminate")
+    process.kill.side_effect = lambda: send("kill")
+    type(process).exitcode = property(lambda self: exitcode())
+    process.is_alive.side_effect = lambda: exitcode() is None
+    return process
+
+
+def _monitor_sleep(*, real_poll_sleep: bool = False) -> Callable[[float], None]:
+    """Return a side effect for asyncio.sleep that ends the runtime monitor's loop.
+
+    The worker's exit polling sleeps too, so its sleeps are told apart by their length
+    and never count toward the two loop iterations the monitor gets.
+
+    Parameters:
+        real_poll_sleep: Whether an exit poll's sleep really sleeps, so that a wait that
+            times out does so without spinning.
+
+    Returns:
+        The side effect.
+    """
+    loop_sleeps = 0
+
+    def sleep(delay: float) -> None:
+        nonlocal loop_sleeps
+        if delay == worker_module._EXIT_POLL_INTERVAL:
+            if real_poll_sleep:
+                time.sleep(delay)
+            return
+        loop_sleeps += 1
+        if loop_sleeps == 2:
+            raise Exception("Test complete")
+
+    return sleep
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("retry_on_timeout", [True, False])
 async def test_monitor_process_runtimes(mock_worker_function, retry_on_timeout):
@@ -519,18 +586,19 @@ async def test_monitor_process_runtimes(mock_worker_function, retry_on_timeout):
             patch("asyncio.sleep") as mock_sleep,
             patch("cloud_tasks.worker.worker.logger") as mock_logger,
         ):
-            # Make sleep raise an exception after first call to break the loop
-            mock_sleep.side_effect = [None, Exception("Test complete")]
+            mock_sleep.side_effect = _monitor_sleep()
 
             worker = Worker(mock_worker_function)
             worker._running = True
             worker._data.max_runtime = 0.2
             worker._data.retry_on_timeout = retry_on_timeout
 
-            # Create a mock process that will exceed max runtime
-            mock_process = MagicMock()
-            mock_process.pid = 123
-            mock_process.is_alive.return_value = False  # Process stays alive after terminate
+            # A process that exceeds max runtime and exits once it is terminated
+            events: list[str] = []
+            mock_process = _process_exiting_on("terminate", events)
+            worker._log_task_timed_out = AsyncMock(
+                side_effect=lambda *args, **kwargs: events.append("reported")
+            )
 
             # Set up process info to indicate it's been running too long
             worker._processes = {
@@ -544,21 +612,19 @@ async def test_monitor_process_runtimes(mock_worker_function, retry_on_timeout):
 
             # Mock task queue for retry_task call
             mock_queue = AsyncMock()
+            mock_queue.retry_task.side_effect = lambda *args: events.append("settled")
+            mock_queue.acknowledge_task.side_effect = lambda *args: events.append("settled")
             worker._task_queue = mock_queue
 
             # Run the monitor for one iteration
             with pytest.raises(Exception, match="Test complete"):
                 await worker._monitor_process_runtimes()
 
-            # Verify process was terminated
-            mock_process.terminate.assert_called_once()
-            # Verify two join calls since process stays alive
-            assert mock_process.join.call_count == 1
-            mock_process.join.assert_has_calls(
-                [
-                    call(timeout=1),  # First join after terminate
-                ]
-            )
+            # The timeout is reported, and the message settled, only once the process is
+            # seen to have exited, which the worker waits for by polling, not by a join
+            assert events == ["terminate", "exited", "reported", "settled"]
+            mock_process.join.assert_not_called()
+            mock_process.kill.assert_not_called()
 
             # Verify task was marked as failed
             if retry_on_timeout:
@@ -588,17 +654,18 @@ async def test_monitor_process_runtimes_no_termination(mock_worker_function, cap
     """Test _monitor_process_runtimes when process does not exit after terminate (SIGTERM) and must be killed (SIGKILL)."""
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
         with patch("asyncio.sleep") as mock_sleep:
-            # Make sleep raise an exception after first call to break the loop
-            mock_sleep.side_effect = [None, Exception("Test complete")]
+            mock_sleep.side_effect = _monitor_sleep(real_poll_sleep=True)
 
             worker = Worker(mock_worker_function)
             worker._running = True
             worker._data.max_runtime = 1
 
-            # Create a mock process that will exceed max runtime
-            mock_process = MagicMock()
-            mock_process.pid = 123
-            mock_process.is_alive.return_value = True  # Process stays alive after terminate
+            # A process that exceeds max runtime, ignores terminate, and exits once killed
+            events: list[str] = []
+            mock_process = _process_exiting_on("kill", events)
+            worker._log_task_timed_out = AsyncMock(
+                side_effect=lambda *args, **kwargs: events.append("reported")
+            )
 
             # Set up process info to indicate it's been running too long
             worker._processes = {
@@ -612,23 +679,17 @@ async def test_monitor_process_runtimes_no_termination(mock_worker_function, cap
 
             # Mock task queue for retry_task call
             mock_queue = AsyncMock()
+            mock_queue.acknowledge_task.side_effect = lambda *args: events.append("settled")
             worker._task_queue = mock_queue
 
             # Run the monitor for one iteration
             with pytest.raises(Exception, match="Test complete"):
                 await worker._monitor_process_runtimes()
 
-            # Verify process was terminated
-            mock_process.terminate.assert_called_once()
-            # Verify two join calls since process stays alive
-            assert mock_process.join.call_count == 2
-            mock_process.join.assert_has_calls(
-                [
-                    call(timeout=1),  # First join after terminate
-                    call(timeout=1),  # Second join after kill
-                ]
-            )
-            mock_process.kill.assert_called_once()  # Verify kill was called after second join
+            # The wait after terminate times out, the process is killed, and only once it
+            # is seen to have exited is the timeout reported and the message settled
+            assert events == ["terminate", "kill", "exited", "reported", "settled"]
+            mock_process.join.assert_not_called()
 
             # Verify task was marked as failed
             mock_queue.acknowledge_task.assert_called_once_with("ack1")

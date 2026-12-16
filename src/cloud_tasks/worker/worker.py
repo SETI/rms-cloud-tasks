@@ -103,6 +103,34 @@ def _peak_memory_gb(process: Any) -> float | None:
     return round(peak_bytes / 1024**3, 3)
 
 
+#: How often, in seconds, a task process is checked while waiting for it to exit
+_EXIT_POLL_INTERVAL = 0.05
+
+
+async def _wait_for_exit(process: Any, timeout: float) -> bool:
+    """Wait for a task process to exit and reap it, without blocking the event loop.
+
+    The process's exit status is checked every _EXIT_POLL_INTERVAL seconds, which reaps
+    the process, recording its peak memory, as soon as it has exited. Process.join
+    instead blocks the event loop, and it waits for the process's sentinel pipe to
+    close; a subprocess the task started can hold that pipe open after the task has
+    exited, and join then returns without reaping it.
+
+    Parameters:
+        process: The task's multiprocessing process.
+        timeout: The longest to wait, in seconds.
+
+    Returns:
+        True if the process has exited, False if it is still running after `timeout`.
+    """
+    deadline = time.monotonic() + timeout
+    while process.exitcode is None:
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_EXIT_POLL_INTERVAL)
+    return True
+
+
 # Type aliases for multiprocessing objects
 # We use Any because MyPy doesn't handle multiprocessing types well
 MP_Queue = Any  # multiprocessing.Queue
@@ -1341,7 +1369,7 @@ class Worker:
                             # just lucky. Either way, we'll kill it off just to be safe.
                             p.kill()
                             # Reap it, so that its peak memory is known for the event below
-                            p.join(timeout=1)
+                            await _wait_for_exit(p, 1)
 
                         elapsed_time = time.time() - process_data["start_time"]
                         peak_memory_gb = _peak_memory_gb(p)
@@ -1727,13 +1755,13 @@ class Worker:
                     # Kill the process that exceeded runtime
                     try:
                         p.terminate()
-                        p.join(timeout=1)
+                        await _wait_for_exit(p, 1)
                         if p.is_alive():
                             logger.warning(
                                 f"Worker #{worker_id} (PID {p.pid}) did not terminate, killing"
                             )
                             p.kill()
-                            p.join(timeout=1)
+                            await _wait_for_exit(p, 1)
                     except Exception as e:
                         logger.error(
                             f"Error terminating process worker #{worker_id} (PID {p.pid}): {e}"

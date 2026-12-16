@@ -457,3 +457,50 @@ async def test_handle_results_reports_peak_memory_of_a_task_that_died(
     mock_log.assert_awaited_once_with(
         "task1", retry=False, elapsed_time=ANY, exit_code=-9, peak_memory_gb=3.0
     )
+
+
+# Forks a subprocess that sleeps for 30 seconds holding the task's copy of its sentinel
+# pipe, writes that subprocess's PID to PIDFILE, and exits
+_FORK_A_SLEEPER = (
+    "import os, time\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    time.sleep(30)\n"
+    "    os._exit(0)\n"
+    "with open(PIDFILE, 'w') as f:\n"
+    "    f.write(str(pid))\n"
+)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.skipif(not hasattr(os, "wait4"), reason="peak memory needs os.wait4")
+@pytest.mark.asyncio
+async def test_wait_for_exit_reaps_a_task_whose_subprocess_outlives_it(tmp_path: Any) -> None:
+    """A task is reaped when it exits, even if a subprocess it started is still running.
+
+    The subprocess holds the task's sentinel pipe open, which would keep Process.join from
+    seeing the exit.
+    """
+    pidfile = tmp_path / "subprocess.pid"
+    p = worker_module._TASK_PROCESS_CLASS(
+        target=exec, args=(_FORK_A_SLEEPER, {"PIDFILE": str(pidfile)})
+    )
+    p.start()
+    try:
+        assert await worker_module._wait_for_exit(p, 20)
+        assert p.exitcode == 0
+        assert worker_module._peak_memory_gb(p) is not None
+    finally:
+        if pidfile.exists():
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        _reap(p)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_exit_gives_up_on_a_running_process() -> None:
+    """A process that is still running after the timeout is reported as not exited."""
+    process = MagicMock()
+    process.exitcode = None
+    start = time.monotonic()
+    assert not await worker_module._wait_for_exit(process, 0.2)
+    assert time.monotonic() - start >= 0.2
