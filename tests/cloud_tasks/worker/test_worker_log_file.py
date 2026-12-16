@@ -148,6 +148,27 @@ def test_worker_exits_on_a_bad_log_file_setting(
     assert not Path("run.jsonl").exists()
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["symbolic", "hard"])
+def test_worker_exits_on_a_link_to_the_event_log(
+    mock_worker_function: WorkerFunction,
+    restore_root_logging: logging.Logger,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    link: Callable[[str, str], None],
+) -> None:
+    """A log file that is a link to the event log file is the event log file too."""
+    Path("events.log").write_text('{"event_type": "earlier"}\n')
+    link("events.log", "worker.log")
+    monkeypatch.setattr(sys, "argv", [*_BASE_ARGV, "--worker-log-file", "worker.log"])
+
+    with pytest.raises(SystemExit) as exc_info:
+        Worker(mock_worker_function)
+
+    assert exc_info.value.code == 1
+    assert "is also the event log file" in caplog.text
+    assert Path("events.log").read_text() == '{"event_type": "earlier"}\n'
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ending", [None, SystemExit(1)], ids=["returns", "exits"])
 async def test_worker_closes_its_log_file_when_it_finishes(

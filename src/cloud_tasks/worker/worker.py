@@ -48,6 +48,25 @@ MP_CTX = multiprocessing.get_context("spawn")
 _DEFAULT_EVENT_LOG_FILE = "events.log"
 
 
+def _same_file(path1: str, path2: str) -> bool:
+    """Whether two paths name the same file, through symbolic or hard links too.
+
+    Parameters:
+        path1: A file path, which need not exist.
+        path2: Another file path, which need not exist.
+
+    Returns:
+        True if both resolve to the same path, or both exist and are the same file.
+    """
+    if os.path.realpath(path1) == os.path.realpath(path2):
+        return True
+    try:
+        return os.path.samefile(path1, path2)
+    except OSError:
+        # At least one doesn't exist yet, and they resolve to different paths
+        return False
+
+
 def _event_log_file_name(parsed_args: argparse.Namespace) -> str:
     """Return the event log file named by --event-log-file, the environment, or default.
 
@@ -1840,9 +1859,9 @@ class Worker:
             sys.exit(1)
         log_file = os.path.abspath(log_file)
         # Log lines among the event log's JSON records would make it unreadable. The
-        # event log may not be written to a file at all, but a log file of the same name
-        # is surely a mistake either way.
-        if log_file == os.path.abspath(_event_log_file_name(parsed_args)):
+        # event log may not be written to a file at all, but a log file that is the same
+        # file is surely a mistake either way.
+        if _same_file(log_file, _event_log_file_name(parsed_args)):
             logger.error(
                 f"The log file {log_file} is also the event log file; choose another file "
                 "for --worker-log-file or --event-log-file"

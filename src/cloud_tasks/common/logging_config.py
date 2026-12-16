@@ -95,7 +95,11 @@ class _AppendingFileHandler(logging.FileHandler):
             )
             if self.stream is None:
                 self.stream = self._open()
-            os.write(self.stream.fileno(), data)
+            written = os.write(self.stream.fileno(), data)
+            if written < len(data):
+                # A full disk, for example; writing the rest separately would let
+                # another process's line in, so the record is reported as failed
+                raise OSError(f"Only {written} of {len(data)} bytes were written")
         except Exception:
             self.handleError(record)
 

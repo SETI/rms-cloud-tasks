@@ -454,3 +454,19 @@ def test_log_file_writes_each_record_in_one_write(
 
     assert len(writes) == 1
     assert log_path.read_text(encoding="utf-8").endswith(f"DEBUG - {long_message}\n")
+
+
+def test_log_file_reports_a_short_write(preserve_logging_state: None, tmp_path: Path) -> None:
+    """A record only partly written, as on a full disk, is reported as a logging error."""
+    configure_logging(level=logging.WARNING)
+    handler = add_log_file(tmp_path / "run.log", logging.DEBUG)
+
+    with (
+        patch("cloud_tasks.common.logging_config.os.write", return_value=3),
+        patch.object(handler, "handleError") as handle_error,
+    ):
+        logging.getLogger("test_log_file").debug("a record longer than three bytes")
+    remove_log_file(handler)
+
+    handle_error.assert_called_once()
+    assert handle_error.call_args.args[0].getMessage() == "a record longer than three bytes"
