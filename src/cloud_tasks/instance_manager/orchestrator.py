@@ -190,6 +190,9 @@ class InstanceOrchestrator:
         # Instances being terminated for failing to start, whose keep-alives don't count
         # as a successful startup unless the termination fails
         self._startup_terminations_pending: set[str] = set()
+        # Untracked instances whose first keep-alive has already reset the count of startup
+        # failures, so that the same keep-alive does not reset it again
+        self._startup_credited: set[str] = set()
         # The most running or starting instances the keep-alive monitor has seen at once
         self._largest_pool_seen = 0
         # Instances this orchestrator has terminated. A worker can send a keep-alive
@@ -429,6 +432,7 @@ class InstanceOrchestrator:
         self._terminated_instances.add(instance_id)
         self._keepalive_first_seen.pop(instance_id, None)
         self._keepalive_last_heard.pop(instance_id, None)
+        self._startup_credited.discard(instance_id)
 
     def _generate_worker_startup_script(self) -> str:
         """
@@ -852,6 +856,7 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         for instance_id in list(self._keepalive_last_heard):
             if instance_id not in active:
                 del self._keepalive_last_heard[instance_id]
+                self._startup_credited.discard(instance_id)
 
         startup_overdue = []
         for instance_id, instance in active.items():
@@ -992,9 +997,22 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         """
         if instance_id in self._keepalive_first_seen:
             return
+        self._credit_untracked_startup(instance_id)
+        self._startup_credited.discard(instance_id)
+        self._keepalive_first_seen[instance_id] = now
+
+    def _credit_untracked_startup(self, instance_id: str) -> None:
+        """Reset the startup failures for a listed instance heard from before it was tracked.
+
+        Each such startup resets the count once, however many times it is looked at
+        before the instance is tracked.
+
+        Parameters:
+            instance_id: The ID of a running or starting instance of this job.
+        """
         if self._started_before_it_was_tracked(instance_id):
             self._reset_startup_failures()
-        self._keepalive_first_seen[instance_id] = now
+            self._startup_credited.add(instance_id)
 
     def _started_before_it_was_tracked(self, instance_id: str) -> bool:
         """Whether a listed instance sent its first keep-alive before it was tracked.
@@ -1004,13 +1022,14 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
 
         Returns:
             bool: True if it has no startup clock, as before its first listing or after a
-            restart, but has been heard from, and is not being terminated for failing to
-            start.
+            restart, but has been heard from, is not being terminated for failing to start,
+            and has not been credited for it already.
         """
         return (
             instance_id not in self._keepalive_first_seen
             and instance_id in self._keepalive_last_heard
             and instance_id not in self._startup_terminations_pending
+            and instance_id not in self._startup_credited
         )
 
     def _reset_startup_failures(self) -> None:
@@ -1064,10 +1083,8 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             # meanwhile must not get one, or the rest of that check would take it for
             # the overdue instance it was before the restart.
             for instance in await self.list_job_instances():
-                if instance["state"] in ("running", "starting") and (
-                    self._started_before_it_was_tracked(instance["id"])
-                ):
-                    self._reset_startup_failures()
+                if instance["state"] in ("running", "starting"):
+                    self._credit_untracked_startup(instance["id"])
             if not self._too_many_startup_failures():
                 return False
             failures = self._startup_failures_wedged + self._startup_failures_silent
@@ -1173,6 +1190,7 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         self._deleted_instances.add(instance_id)
         self._keepalive_first_seen.pop(instance_id, None)
         self._keepalive_last_heard.pop(instance_id, None)
+        self._startup_credited.discard(instance_id)
         return True
 
     def _get_default_boot_disk_type(self) -> str:
@@ -1929,6 +1947,7 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 self._deleted_instances.discard(instance_id)
                 self._keepalive_first_seen.pop(instance_id, None)
                 self._keepalive_last_heard.pop(instance_id, None)
+                self._startup_credited.discard(instance_id)
                 return instance_id
 
         results = await asyncio.gather(

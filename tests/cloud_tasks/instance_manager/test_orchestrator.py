@@ -1273,6 +1273,39 @@ async def test_startup_failure_abort_leaves_a_restarted_candidate_untracked(
     assert "instance-1" not in orchestrator._keepalive_first_seen
 
 
+@pytest.mark.asyncio
+async def test_untracked_startup_is_credited_only_once(orchestrator: Any) -> None:
+    """A keep-alive from an untracked instance resets the count once, not at every look.
+
+    An instance restarted while an abort waited is credited without starting its
+    startup clock, and a later abort check must not credit the same keep-alive again.
+    """
+    import time
+
+    orchestrator._keepalive_max_startup_failures = 2
+    orchestrator._running = True
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="running")]
+    )
+    # instance-1 was restarted, which cleared its tracking, and then sent a keep-alive
+    orchestrator.record_keepalive("instance-1")
+    orchestrator._startup_failures_wedged = 2
+
+    assert await orchestrator._abort_if_too_many_startup_failures() is False
+    assert orchestrator._startup_failures_wedged == 0
+
+    # Two more instances fail to start, with no new successful startup
+    orchestrator._startup_failures_silent = 2
+    assert await orchestrator._abort_if_too_many_startup_failures() is True
+
+    # Once a check tracks it, the credit is spent, and it is not credited again
+    orchestrator._startup_failures_silent = 2
+    orchestrator._track_listed_instance("instance-1", time.time())
+    assert "instance-1" not in orchestrator._startup_credited
+    assert orchestrator._startup_failures_silent == 2
+
+
 def test_first_keepalive_resets_the_startup_failure_count(orchestrator: Any) -> None:
     """An instance's first keep-alive clears the count; later ones from it don't matter."""
     import time
