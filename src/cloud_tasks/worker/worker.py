@@ -858,7 +858,12 @@ class Worker:
         the same signal can reach it as reached the worker, or the instance can go.
         Its task must run again elsewhere, whatever --retry-on-exit says about tasks
         that exit on their own.
+
+        Tasks from a local task file or factory are left alone: they can't be put back,
+        and an event saying they will be retried would be false.
         """
+        if self._task_source:
+            return
         if not self._data.retry_on_exit:
             logger.info("Tasks interrupted from now on will be retried, not acknowledged")
             self._data.retry_on_exit = True
@@ -1257,12 +1262,19 @@ class Worker:
                 # Update the number of active processes in case one of them has exited
                 # prematurely
                 async with self._process_ops_semaphore:
+                    # Whether to retry an exited task is decided when its exit is seen. A
+                    # shutdown signal or termination notice that arrives while the events
+                    # below are sent describes the tasks running then, not one that had
+                    # already exited on its own.
                     exited_processes = {}
                     for worker_id, process_data in self._processes.items():
                         p = process_data["process"]
                         if not p.is_alive():
                             logger.debug(f"Worker #{worker_id} (PID {p.pid}) has exited")
-                            exited_processes[worker_id] = process_data
+                            exited_processes[worker_id] = (
+                                process_data,
+                                self._data.retry_on_exit,
+                            )
 
                     # Now go through the result queue
                     while not self._result_queue.empty():
@@ -1357,7 +1369,7 @@ class Worker:
 
                     # Check for processes that exited prematurely; we didn't get result messages
                     # from these
-                    for worker_id, process_data in exited_processes.items():
+                    for worker_id, (process_data, retry) in exited_processes.items():
                         self._num_tasks_exited += 1
                         try:
                             exit_code = process_data["process"].exitcode
@@ -1369,11 +1381,11 @@ class Worker:
                             f"Worker #{worker_id} (PID {p.pid}) processing task "
                             f'"{task["task_id"]}" exited prematurely in {elapsed_time:.1f} seconds '
                             f"with exit code {exit_code}; "
-                            f"{'retrying' if self._data.retry_on_exit else 'not retrying'}"
+                            f"{'retrying' if retry else 'not retrying'}"
                         )
                         await self._log_task_exited(
                             task["task_id"],
-                            retry=(retry := self._data.retry_on_exit),
+                            retry=retry,
                             elapsed_time=elapsed_time,
                             exit_code=exit_code,
                         )

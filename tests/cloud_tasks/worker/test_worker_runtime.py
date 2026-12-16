@@ -399,6 +399,74 @@ async def test_exit_event_and_queue_agree_when_a_signal_arrives_meanwhile(
 
 
 @pytest.mark.asyncio
+async def test_tasks_that_exited_before_a_signal_are_not_retried(
+    mock_worker_function: Any,
+) -> None:
+    """Two tasks that exited on their own are both acknowledged, though a signal came.
+
+    Both exits were seen before the shutdown signal arrived, while the first one's event
+    was being sent; the signal describes the tasks still running, not these.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+        worker._data.retry_on_exit = False
+
+        worker._running = True
+        mock_queue = AsyncMock()
+        worker._task_queue = mock_queue
+        worker._processes = {}
+        for n in (1, 2):
+            mock_process = MagicMock()
+            mock_process.pid = 100 + n
+            mock_process.is_alive.return_value = False
+            mock_process.exitcode = 1
+            worker._processes[n] = {
+                "worker_id": n,
+                "process": mock_process,
+                "start_time": time.time(),
+                "task": {"task_id": f"t{n}", "data": {}, "ack_id": f"ack-{n}"},
+            }
+
+        async def log_task_exited(*args: Any, **kwargs: Any) -> None:
+            # A shutdown signal arrives while the first event is on its way
+            worker._retry_interrupted_tasks()
+
+        worker._log_task_exited = AsyncMock(side_effect=log_task_exited)  # type: ignore[method-assign]
+
+        async def stop(*args: Any, **kwargs: Any) -> None:
+            worker._running = False
+
+        with patch("asyncio.sleep", side_effect=stop):
+            await worker._handle_results()
+
+        assert worker._data.retry_on_exit is True
+        assert [c.kwargs["retry"] for c in worker._log_task_exited.call_args_list] == [
+            False,
+            False,
+        ]
+        assert mock_queue.acknowledge_task.call_count == 2
+        mock_queue.retry_task.assert_not_called()
+
+
+def test_shutdown_does_not_claim_retries_for_local_tasks(
+    mock_worker_function: Any, tmp_path: Any
+) -> None:
+    """With a local task file, a shutdown signal leaves retry_on_exit alone.
+
+    A local task can't be put back, so an event saying it will be retried would be false.
+    """
+    task_file = tmp_path / "tasks.json"
+    task_file.write_text("[]")
+    with patch("sys.argv", ["worker.py", "--task-file", str(task_file)]):
+        worker = Worker(mock_worker_function)
+    assert not worker._data.retry_on_exit
+    with patch("signal.signal"):
+        worker._signal_handler(signal.SIGTERM, None)
+
+    assert not worker._data.retry_on_exit
+
+
+@pytest.mark.asyncio
 async def test_termination_notice_makes_interrupted_tasks_retry(
     mock_worker_function: Any,
 ) -> None:

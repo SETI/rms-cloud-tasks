@@ -328,8 +328,9 @@ minutes), the worker:
 Tasks that are still running when the instance goes are not acknowledged, so their queue
 messages become visible again and another worker runs them. That includes a task whose
 process is ended by the shutdown before the worker is: once a termination notice or a
-shutdown signal has arrived, a task process that exits without a result is retried
-whatever ``--retry-on-exit`` says, since it was interrupted rather than failed. Two cases
+shutdown signal has arrived, a task process found to have exited without a result is
+retried whatever ``--retry-on-exit`` says, since it was interrupted rather than failed. One
+already found to have exited before then follows ``--retry-on-exit``. Two cases
 are left out: a task that ran past ``--max-runtime`` was ended for that, and is retried only
 if ``--retry-on-timeout`` says so; and tasks read from a local task file are never re-queued
 (see above). When the job is run with the
