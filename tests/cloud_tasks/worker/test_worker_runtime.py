@@ -559,6 +559,60 @@ async def test_reported_result_survives_a_failed_event(mock_worker_function: Any
         assert worker._processes == {}
 
 
+@pytest.mark.asyncio
+async def test_result_handling_survives_a_failed_diagnostic_event(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """Result handling goes on when the event reporting its own error can't be sent either.
+
+    The event queue rejects the completion event and then the non_fatal_exception event
+    about it; the kept result is handled on the next pass rather than stranded.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+
+        worker._running = True
+        mock_queue = AsyncMock()
+        worker._task_queue = mock_queue
+        mock_process = MagicMock()
+        mock_process.pid = 101
+        mock_process.is_alive.return_value = False
+        mock_process.exitcode = 0
+        worker._processes = {
+            1: {
+                "worker_id": 1,
+                "process": mock_process,
+                "start_time": time.time(),
+                "task": {"task_id": "t1", "data": {}, "ack_id": "ack-1"},
+            }
+        }
+        results = [(1, False, "done")]
+        result_queue = MagicMock()
+        result_queue.empty.side_effect = lambda: not results
+        result_queue.get_nowait.side_effect = lambda: results.pop(0)
+        worker._result_queue = result_queue
+
+        async def log_task_completed(*args: Any, **kwargs: Any) -> None:
+            if worker._log_task_completed.call_count == 1:
+                raise RuntimeError("publish failed")
+
+        worker._log_task_completed = AsyncMock(side_effect=log_task_completed)  # type: ignore[method-assign]
+        worker._log_non_fatal_exception = AsyncMock(  # type: ignore[method-assign]
+            side_effect=RuntimeError("publish failed again")
+        )
+
+        async def sleep(delay: float) -> None:
+            if delay != 1:  # The pause after the error lets the loop run again
+                worker._running = False
+
+        with patch("asyncio.sleep", side_effect=sleep):
+            await worker._handle_results()
+
+        assert worker._log_task_completed.call_count == 2
+        mock_queue.acknowledge_task.assert_called_once_with("ack-1")
+        assert worker._processes == {}
+
+
 def test_shutdown_does_not_claim_retries_for_local_tasks(
     mock_worker_function: Any, tmp_path: Any
 ) -> None:
@@ -961,7 +1015,9 @@ async def test_monitor_process_runtimes(mock_worker_function, retry_on_timeout):
 
 
 @pytest.mark.asyncio
-async def test_monitor_process_runtimes_spares_a_reported_result(mock_worker_function) -> None:
+async def test_monitor_process_runtimes_spares_a_reported_result(
+    mock_worker_function: Callable[..., Any],
+) -> None:
     """A task past max_runtime whose result is waiting to be handled is not timed out.
 
     Its result was kept after sending its event failed; timing it out would report and

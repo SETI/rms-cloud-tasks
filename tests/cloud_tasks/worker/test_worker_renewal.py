@@ -3,6 +3,8 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -934,3 +936,50 @@ async def test_direct_visibility_renewal_worker_interval_not_reached_then_exits(
                 await worker._visibility_renewal_worker()
 
             mock_queue.extend_message_visibility.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """A task whose result is waiting to be handled keeps its message hidden.
+
+    Its process has exited and it is past max_runtime, which would normally end renewal,
+    but until its result is handled another worker must not get the task.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    worker._data.max_runtime = 300
+    mock_queue = AsyncMock()
+    mock_queue.get_max_visibility_timeout = MagicMock(return_value=100)
+    worker._task_queue = mock_queue
+    mock_process = MagicMock()
+    mock_process.is_alive.return_value = False
+    now = 1_000_000.0
+    worker._processes = {
+        1: {
+            "worker_id": 1,
+            "process": mock_process,
+            "start_time": now - 1000,
+            "last_renewal_time": now - 1000,
+            "task": {"task_id": "t1", "ack_id": "ack-1"},
+            "reported": (False, "done"),
+        }
+    }
+    # Every look at the clock is 20 seconds after the one before, past the renewal
+    # interval of 10 seconds, whoever else (such as logging) also looks
+    ticks = [now]
+
+    def clock() -> float:
+        ticks[0] += 20
+        return ticks[0]
+
+    async def stop(delay: float) -> None:
+        worker._running = False
+
+    with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
+        with patch("asyncio.sleep", side_effect=stop):
+            await worker._visibility_renewal_worker()
+
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 100)

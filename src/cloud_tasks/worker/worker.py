@@ -1542,7 +1542,13 @@ class Worker:
 
             except Exception as e:
                 logger.error(f"Error handling results: {e}", exc_info=True)
-                await self._log_non_fatal_exception(traceback.format_exc())
+                try:
+                    await self._log_non_fatal_exception(traceback.format_exc())
+                except Exception as log_error:
+                    # Sending it can fail for the same reason as the event above. Keep
+                    # handling results regardless: a result kept after its event failed is
+                    # handled again on the next pass.
+                    logger.error(f"Could not send a non_fatal_exception event: {log_error}")
                 await asyncio.sleep(1)  # Wait a bit longer on error
 
     async def _wait_for_shutdown(self, interval: float = 0.5) -> None:
@@ -1958,37 +1964,44 @@ class Worker:
                                 current_time - process_data["last_renewal_time"]
                             )
 
-                            # Renew if we haven't renewed recently and the task is still running
-                            if (
-                                time_since_last_renewal >= when_to_renew
-                                and process_data["process"].is_alive()
+                            # Renew if we haven't renewed recently and the task is still running,
+                            # or has finished with a result that is waiting to be handled
+                            if time_since_last_renewal >= when_to_renew and (
+                                "reported" in process_data or process_data["process"].is_alive()
                             ):
                                 renewal_needed.append((worker_id, process_data))
 
                     # Renew visibility timeouts
                     for worker_id, process_data in renewal_needed:
+                        extension = max_visibility
                         try:
-                            time_left = int(
-                                self._data.max_runtime - (current_time - process_data["start_time"])
-                            )
-                            if time_left <= 0:
-                                # Task has exceeded max runtime, don't renew
-                                continue
+                            if "reported" not in process_data:
+                                time_left = int(
+                                    self._data.max_runtime
+                                    - (current_time - process_data["start_time"])
+                                )
+                                if time_left <= 0:
+                                    # Task has exceeded max runtime, don't renew
+                                    continue
+                                extension = time_left + 10
+                            # A task whose result is waiting to be handled, after its event
+                            # could not be sent, is held for as long as the queue allows, so
+                            # that no other worker runs it meanwhile
 
                             # extend_message_visibility will automatically clip
                             # to the maximum value allowed
                             await self._task_queue.extend_message_visibility(
-                                process_data["task"]["ack_id"], time_left + 10
+                                process_data["task"]["ack_id"], extension
                             )
                             process_data["last_renewal_time"] = current_time
                             logger.debug(
                                 f"Renewed visibility timeout for worker #{worker_id} "
-                                f"task {process_data['task']['task_id']} for {time_left + 10}s"
+                                f"task {process_data['task']['task_id']} for {extension}s"
                             )
                         except Exception as e:
                             logger.warning(
                                 f"Failed to renew visibility timeout for worker #{worker_id} "
-                                f"task {process_data['task']['task_id']} for {time_left + 10}s: {e}"
+                                f"task {process_data['task']['task_id']} for {extension}s: {e}"
                             )
                             # Continue with other renewals - we'll have more opportunities
                             # to try this one again
