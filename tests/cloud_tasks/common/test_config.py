@@ -1055,10 +1055,10 @@ def test_boot_disk_types_capitalization(config_obj):
 def test_runconfig_keepalive_fields() -> None:
     """RunConfig validates the keep-alive options.
 
-    Covers: positive values are accepted; all three fields default to None (downstream
-    code substitutes the built-in defaults); the two timeouts accept 0 (which disables
-    that check) but reject negative values; keepalive_interval must be strictly
-    positive (0 and negatives are rejected).
+    Covers: positive values are accepted; all four fields default to None (downstream
+    code substitutes the built-in defaults); the two timeouts and the startup failure
+    limit accept 0 (which disables that check) but reject negative values;
+    keepalive_interval must be strictly positive (0 and negatives are rejected).
     """
     config = RunConfig(keepalive_interval=45, keepalive_startup_timeout=600, keepalive_timeout=300)
     assert config.keepalive_interval == 45
@@ -1081,6 +1081,15 @@ def test_runconfig_keepalive_fields() -> None:
         RunConfig(keepalive_startup_timeout=-1)
     with pytest.raises(ValueError):
         RunConfig(keepalive_timeout=-1)
+
+    # The startup failure limit defaults to None, accepts 0 (no limit), rejects negatives
+    assert RunConfig().keepalive_max_startup_failures is None
+    assert RunConfig(keepalive_max_startup_failures=0).keepalive_max_startup_failures == 0
+    assert RunConfig(keepalive_max_startup_failures=7).keepalive_max_startup_failures == 7
+    with pytest.raises(
+        ValueError, match=r"keepalive_max_startup_failures\n.*greater than or equal to 0"
+    ):
+        RunConfig(keepalive_max_startup_failures=-1)
 
 
 def test_runconfig_max_memory_allowed_per_task() -> None:
