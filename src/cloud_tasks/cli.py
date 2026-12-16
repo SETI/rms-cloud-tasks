@@ -21,7 +21,13 @@ from prettytable import PrettyTable, TableStyle
 from tqdm import tqdm  # type: ignore[import-untyped]
 
 from .common.config import Config, load_config
-from .common.logging_config import configure_logging
+from .common.logging_config import (
+    LOG_LEVEL_NAMES,
+    add_log_file,
+    configure_logging,
+    remove_log_file,
+    set_console_log_level,
+)
 from .common.task_db import TaskDatabase
 from .common.time_utils import parse_utc, utc_now
 from .instance_manager import create_instance_manager
@@ -1333,6 +1339,8 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
         # Track if we should stop
         job_complete = False
         interrupted = False
+        # Whether the user chose to leave the instances running when interrupted
+        leave_instances = False
         stop_signal = asyncio.Event()
 
         async def monitor_events_wrapper() -> None:
@@ -1439,6 +1447,7 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
                 logger.info("Use --continue to resume the job on new instances")
             elif choice == "L":
                 logger.info("Leaving instances running. Use --continue to resume.")
+                leave_instances = True
                 await orchestrator.stop(terminate_instances=False)
                 logger.info(f"Database saved to: {db_file}")
             elif choice == "C":
@@ -1453,6 +1462,7 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     # If interrupted again, default to leaving instances running
                     logger.info("Received second interrupt. Leaving instances running.")
+                    leave_instances = True
                     await orchestrator.stop(terminate_instances=False)
                     logger.info(f"Database saved to: {db_file}")
             else:
@@ -1483,11 +1493,14 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
             # Restore original signal handler
             signal.signal(signal.SIGINT, old_handler)
 
-        # If the orchestrator aborted the job (no worker ever sent a keep-alive event),
-        # the instances have already been terminated; report the failure and exit
+        # If the orchestrator aborted the job (its instances kept failing to start), it
+        # has normally terminated the instances already. Its cleanup can have failed and
+        # be waiting to be retried, though, when the job finished or was interrupted, so
+        # terminate whatever is left, unless the user chose to leave the instances running;
+        # once the abort has cleaned up there is nothing.
         if orchestrator.keepalive_abort_reason is not None:
             logger.error(f"Job aborted: {orchestrator.keepalive_abort_reason}")
-            await orchestrator.stop(terminate_instances=False)
+            await orchestrator.stop(terminate_instances=not leave_instances)
             sys.exit(1)
 
         # If job completed normally, clean up
@@ -1664,7 +1677,7 @@ def log_task_stats(
     task_slots: int | None = None,
 ) -> None:
     """
-    Log task statistics (counts, exceptions, elapsed time stats).
+    Log task statistics (counts, exceptions, elapsed time and peak memory stats).
     Used by both print_status_summary and print_final_report.
 
     Parameters:
@@ -1712,6 +1725,18 @@ def log_task_stats(
             logger.info(f"    Median: {stats['percentiles']['median']:.2f} seconds")
             logger.info(f"    90th %: {stats['percentiles']['p90']:.2f} seconds")
             logger.info(f"    95th %: {stats['percentiles']['p95']:.2f} seconds")
+
+    memory = stats.get("memory_stats")
+    if memory:
+        logger.info("  Peak memory statistics:")
+        logger.info(
+            f"    Range:  {memory['min']:.3f} to {memory['max']:.3f} GB "
+            f"(largest: task {memory['max_task_id']})"
+        )
+        logger.info(f"    Mean:   {memory['mean']:.3f} +/- {memory['std']:.3f} GB")
+        logger.info(f"    Median: {memory['median']:.3f} GB")
+        logger.info(f"    90th %: {memory['p90']:.3f} GB")
+        logger.info(f"    95th %: {memory['p95']:.3f} GB")
 
     if include_remaining_ids and len(remaining_task_ids) > 0 and len(remaining_task_ids) < 50:
         logger.info(f"  Remaining tasks: {', '.join(remaining_task_ids)}")
@@ -2597,6 +2622,18 @@ def add_common_args(
         default=0,
         help="Increase verbosity level (default is warning, -v for info, -vv or more for debug)",
     )
+    parser.add_argument(
+        "--log-file",
+        help="Also write log output to this file, appending if it exists; its level is set "
+        "separately with --log-file-level",
+    )
+    parser.add_argument(
+        "--log-file-level",
+        type=str.upper,
+        choices=LOG_LEVEL_NAMES,
+        default="DEBUG",
+        help="Logging level for --log-file, independent of --verbose (default: DEBUG)",
+    )
 
 
 def add_instance_pool_args(parser: argparse.ArgumentParser) -> None:
@@ -2714,6 +2751,14 @@ def add_instance_pool_args(parser: argparse.ArgumentParser) -> None:
         type=int,
         help="Seconds to wait after a keep-alive event for the next one before declaring "
         "the instance crashed and terminating it; 0 disables the check (default: 300)",
+    )
+    parser.add_argument(
+        "--keepalive-max-startup-failures",
+        type=int,
+        help="How many instances in a row may fail to send their first keep-alive event, "
+        "with no instance starting successfully in between, before all instances are "
+        "terminated and the job is aborted; 0 means no limit (default: 3 for each instance "
+        "in the largest pool seen, and at least 10)",
     )
     parser.add_argument(
         "--retry-on-exit",
@@ -3202,6 +3247,7 @@ def run_argv(argv: list[str] | None = None) -> int:
     Returns:
         int: Exit code (0 on success; non-zero on failure or sys.exit).
     """
+    log_file_handler: logging.Handler | None = None
     try:
         parser = build_parser()
         args = parser.parse_args(argv)
@@ -3221,11 +3267,19 @@ def run_argv(argv: list[str] | None = None) -> int:
             args.verbose = 1
         if hasattr(args, "verbose"):
             if args.verbose == 0:
-                logging.getLogger().setLevel(logging.WARNING)
+                set_console_log_level(logging.WARNING)
             elif args.verbose == 1:
-                logging.getLogger().setLevel(logging.INFO)
+                set_console_log_level(logging.INFO)
             elif args.verbose > 1:
-                logging.getLogger().setLevel(logging.DEBUG)
+                set_console_log_level(logging.DEBUG)
+        if getattr(args, "log_file", None):
+            try:
+                log_file_handler = add_log_file(
+                    args.log_file, getattr(logging, args.log_file_level)
+                )
+            except OSError as e:
+                print(f"Cannot open log file {args.log_file}: {e}")
+                sys.exit(1)
 
         # Load configuration
         logger.info(f"Loading configuration from {args.config}")
@@ -3248,6 +3302,11 @@ def run_argv(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n\nOperation interrupted by user.")
         return 130
+    finally:
+        # A caller that invokes run_argv more than once must not have a later
+        # invocation keep writing to an earlier one's log file
+        if log_file_handler is not None:
+            remove_log_file(log_file_handler)
 
 
 def main() -> None:

@@ -38,6 +38,13 @@ All commands support these common options:
 --config CONFIG        Path to configuration file (optional if no configuration file is needed)
 --provider PROVIDER    Cloud provider (aws or gcp), overrides configuration file
 --verbose, -v          Enable verbose output (-v for INFO, -vv for DEBUG, default is WARNING)
+--log-file LOG_FILE    Also write log output to this file. An existing file is appended to,
+                       so a resumed run adds to the log of the run it resumes. The directory
+                       must already exist.
+--log-file-level LEVEL  Logging level for ``--log-file``: DEBUG, INFO, WARNING, ERROR, or
+                        CRITICAL (default DEBUG). It is independent of ``--verbose``, so the
+                        file can keep full detail while the console shows only warnings, or
+                        the other way around.
 
 
 .. _cli_job_specific_options:
@@ -228,6 +235,11 @@ options in the configuration file (see :ref:`config_worker_and_manage_pool_optio
 --keepalive-timeout SECONDS            How long to wait after a keep-alive event for the next one
                                        before declaring the instance crashed and terminating it;
                                        0 disables the check (defaults to 300)
+--keepalive-max-startup-failures N     How many instances in a row may fail to send their first
+                                       keep-alive event, with no instance starting successfully
+                                       in between, before all instances are terminated and the
+                                       job is aborted; 0 means no limit (defaults to 3 for each
+                                       instance in the largest pool seen, and at least 10)
 
 
 .. _cli_information_commands:
@@ -602,6 +614,8 @@ queues as well, which discards those tasks.
 - Task counts by status
 - Total elapsed time and throughput (tasks/hour)
 - Task execution time statistics (range, mean, median, 90th/95th percentile)
+- Task peak memory statistics (range and the task that used the most, mean, median,
+  90th/95th percentile)
 - Exception summaries with counts
 - Spot termination tracking
 

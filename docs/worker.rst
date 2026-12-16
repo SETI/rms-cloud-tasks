@@ -193,6 +193,8 @@ Optional Parameters
 --simulate-spot-termination-after SECONDS  Number of seconds after worker start to simulate a spot termination notice [or ``RMS_CLOUD_TASKS_SIMULATE_SPOT_TERMINATION_AFTER``]
 --simulate-spot-termination-delay SECONDS  Number of seconds after a simulated spot termination notice to forcibly kill all running tasks [or ``RMS_CLOUD_TASKS_SIMULATE_SPOT_TERMINATION_DELAY``]
 --verbose                                  Set the console log level to DEBUG instead of INFO
+--worker-log-file LOG_FILE                 Also write log output to this file, appending if it exists; the task processes write their output, including anything the task function logs, to the same file. The directory must already exist [or ``RMS_CLOUD_TASKS_WORKER_LOG_FILE``]
+--worker-log-file-level LEVEL              Logging level for ``--worker-log-file``: DEBUG, INFO, WARNING, ERROR, or CRITICAL, independent of ``--verbose`` [or ``RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL``] (default DEBUG)
 
 
 Specifying Additional Arguments
@@ -253,8 +255,11 @@ cannot report anything itself. It is ``null`` on platforms that do not report it
 and when the task's process had not finished exiting by the time the event was sent, which
 can happen to a process that was terminated for running too long. The ``run`` command also
 stores it
-in the ``peak_memory_gb`` column of the job database's ``tasks`` table, which helps when
-choosing ``min_memory_per_task``.
+in the ``peak_memory_gb`` column of the job database's ``tasks`` table, keeping the largest
+over all of a task's attempts when it is retried, and its periodic and
+final summaries report the range (with the task that used the most), mean, median, and
+90th and 95th percentiles of the tasks' peak memory, which helps when choosing
+``min_memory_per_task``.
 
 The ``event_type`` field can have the following values:
 

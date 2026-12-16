@@ -6,11 +6,12 @@ import os
 import types
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from filecache import FCPath
 
+from cloud_tasks.common.logging_config import configure_logging
 from cloud_tasks.worker.worker import Worker, WorkerData
 
 _DEFAULT_ARGS = {
@@ -39,6 +40,8 @@ _DEFAULT_ARGS = {
     "event_log_to_queue": False,
     "keepalive_interval": None,
     "verbose": False,
+    "worker_log_file": None,
+    "worker_log_file_level": None,
     "retry_on_timeout": None,
     "retry_on_exception": None,
     "retry_on_exit": None,
@@ -497,14 +500,18 @@ def test_worker_properties(mock_worker_function) -> None:
             assert worker._data.event_log_file == "temp_log.json"
 
 
-def test_worker_init_with_verbose_logging(mock_worker_function) -> None:
-    """Test Worker initialization with verbose logging."""
-    with patch("sys.argv", ["worker.py", "--verbose", "--provider", "AWS", "--job-id", "test-job"]):
-        with patch("logging.getLogger") as mock_get_logger:
-            mock_logger = MagicMock()
-            mock_get_logger.return_value = mock_logger
-            _ = Worker(mock_worker_function)
-            mock_logger.setLevel.assert_called_once_with(logging.DEBUG)
+def test_worker_init_with_verbose_logging(
+    mock_worker_function: Any, restore_root_logging: logging.Logger
+) -> None:
+    """--verbose shows DEBUG on the console, not only lets it past the root logger."""
+    configure_logging(level=logging.INFO)
+    argv = ["worker.py", "--verbose", "--provider", "AWS", "--job-id", "test-job"]
+    with patch("sys.argv", argv):
+        _ = Worker(mock_worker_function)
+    console = [
+        h for h in restore_root_logging.handlers if h.get_name() == "rms_cloud_tasks_console"
+    ]
+    assert [h.level for h in console] == [logging.DEBUG]
 
 
 def test_worker_init_event_log_to_queue_without_provider(mock_worker_function: Any) -> None:

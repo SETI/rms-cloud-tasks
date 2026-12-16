@@ -294,6 +294,10 @@ class RunConfig(BaseModel, validate_assignment=True):
     # Seconds to wait after a keep-alive event for the next one before declaring the
     # instance dead; 0 disables the check (default 300 seconds)
     keepalive_timeout: NonNegativeInt | None = None
+    # How many instances in a row may fail to send their first keep-alive event, with
+    # no instance starting successfully in between, before the job is aborted; 0 means
+    # no limit (default 3 for each instance in the largest pool seen, and at least 10)
+    keepalive_max_startup_failures: NonNegativeInt | None = None
 
     #
     # Database options

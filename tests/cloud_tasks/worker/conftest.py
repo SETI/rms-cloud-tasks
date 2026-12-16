@@ -10,6 +10,7 @@ parsing from environment.
 """
 
 import json
+import logging
 import os
 import pathlib
 import signal
@@ -36,6 +37,42 @@ def run_in_tmp_dir(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> N
     instead of leaving them in the working tree, where .gitignore's "*.log" hides them.
     """
     monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def no_ambient_log_file_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove any worker log file settings the environment running the tests has.
+
+    Every Worker reads them, so a setting in the environment would send any worker
+    test's output to that file, or make the worker exit over a bad path or level.
+    """
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE", raising=False)
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL", raising=False)
+
+
+@pytest.fixture
+def restore_root_logging() -> Generator[logging.Logger, None, None]:
+    """Yield the root logger, then undo any handler and level changes made to it.
+
+    Handlers the test added are removed and closed, so a log file a Worker opened does
+    not stay attached to later tests.
+    """
+    root = logging.getLogger()
+    saved_level = root.level
+    saved_handlers = list(root.handlers)
+    saved_handler_levels = {handler: handler.level for handler in saved_handlers}
+    try:
+        yield root
+    finally:
+        for handler in list(root.handlers):
+            if handler not in saved_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        for handler in saved_handlers:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+            handler.setLevel(saved_handler_levels[handler])
+        root.setLevel(saved_level)
 
 
 def _mock_worker_function(task_id: str, task_data: dict[str, Any], worker: Any) -> tuple[bool, str]:

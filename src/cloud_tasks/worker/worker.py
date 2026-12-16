@@ -32,11 +32,55 @@ try:
 except ImportError:  # pragma: no cover - the resource module is unavailable on Windows
     resource = None  # type: ignore[assignment]
 
-from ..common.logging_config import configure_logging
+from ..common.logging_config import (
+    LOG_LEVEL_NAMES,
+    add_log_file,
+    configure_logging,
+    remove_log_file,
+    set_console_log_level,
+)
 from ..common.time_utils import utc_now_iso
 from ..queue_manager import QueueManager, create_queue
 
 MP_CTX = multiprocessing.get_context("spawn")
+
+#: The event log file used when --event-log-file and its environment variable are not set
+_DEFAULT_EVENT_LOG_FILE = "events.log"
+
+
+def _same_file(path1: str, path2: str) -> bool:
+    """Whether two paths name the same file, through symbolic or hard links too.
+
+    Parameters:
+        path1: A file path, which need not exist.
+        path2: Another file path, which need not exist.
+
+    Returns:
+        True if both resolve to the same path, or both exist and are the same file.
+    """
+    if os.path.realpath(path1) == os.path.realpath(path2):
+        return True
+    try:
+        return os.path.samefile(path1, path2)
+    except OSError:
+        # At least one doesn't exist yet, and they resolve to different paths
+        return False
+
+
+def _event_log_file_name(parsed_args: argparse.Namespace) -> str:
+    """Return the event log file named by --event-log-file, the environment, or default.
+
+    Parameters:
+        parsed_args: The parsed command line arguments.
+
+    Returns:
+        The event log file's name, as given.
+    """
+    return (
+        parsed_args.event_log_file
+        or os.getenv("RMS_CLOUD_TASKS_EVENT_LOG_FILE")
+        or _DEFAULT_EVENT_LOG_FILE
+    )
 
 
 if hasattr(os, "wait4"):
@@ -380,6 +424,18 @@ def _parse_args(
         action="store_true",
         help="Set the log level to DEBUG",
     )
+    parser.add_argument(
+        "--worker-log-file",
+        help="Also write log output, including that of the task processes, to this file, "
+        "appending if it exists [overrides $RMS_CLOUD_TASKS_WORKER_LOG_FILE]",
+    )
+    parser.add_argument(
+        "--worker-log-file-level",
+        type=str.upper,
+        choices=LOG_LEVEL_NAMES,
+        help="Logging level for --worker-log-file, independent of --verbose "
+        "[overrides $RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL] (default DEBUG)",
+    )
 
     return parser.parse_args(args)
 
@@ -509,6 +565,8 @@ class WorkerData:
         self.event_log_queue_name: str | None = None
         self.event_log_to_file: bool = False  #: Whether to log events to a file
         self.event_log_file: str | None = None  #: The name of the file to log events to
+        self.log_file: str | None = None  #: The file to also write log output to
+        self.log_file_level: int = logging.DEBUG  #: The logging level for log_file
         #: The interval in seconds between keep-alive events (0 disables them)
         self.keepalive_interval: float = 60.0
         self.instance_type: str | None = None  #: The instance type this task is running on
@@ -579,13 +637,21 @@ class Worker:
         parsed_args = _parse_args(argparser, args)
 
         if parsed_args.verbose:
-            logging.getLogger().setLevel(logging.DEBUG)
-
-        logger.info("Configuration:")
+            set_console_log_level(logging.DEBUG)
 
         # Create the inheritable properties object first
         self._data = WorkerData()
         self._data.args = parsed_args
+
+        # Open the log file before logging the configuration, so that the file has it too.
+        # start() closes it when it returns.
+        self._log_file_handler: logging.Handler | None = None
+        self._open_log_file(parsed_args)
+
+        logger.info("Configuration:")
+        logger.info(f"  Log file: {self._data.log_file}")
+        if self._data.log_file is not None:
+            logger.info(f"  Log file level: {logging.getLevelName(self._data.log_file_level)}")
 
         # Set up multiprocessing events
         self._data.shutdown_event = cast(MP_Event, MP_CTX.Event())
@@ -693,11 +759,7 @@ class Worker:
         logger.info(f"  Event log to file: {self._data.event_log_to_file}")
 
         # Get event log file from args or environment variable
-        self._data.event_log_file = parsed_args.event_log_file or os.getenv(
-            "RMS_CLOUD_TASKS_EVENT_LOG_FILE"
-        )
-        if not self._data.event_log_file:
-            self._data.event_log_file = "events.log"
+        self._data.event_log_file = _event_log_file_name(parsed_args)
         logger.info(f"  Event log file: {self._data.event_log_file}")
 
         self._data.event_log_to_queue = parsed_args.event_log_to_queue
@@ -1248,7 +1310,20 @@ class Worker:
             await asyncio.sleep(1)
 
     async def start(self) -> None:
-        """Start the worker and begin processing tasks."""
+        """Start the worker and process tasks until it is shut down.
+
+        The log file given by --worker-log-file, if any, is closed when this returns, so
+        that logging by whatever runs afterwards in this process doesn't go to it.
+        """
+        try:
+            await self._start()
+        finally:
+            if self._log_file_handler is not None:
+                remove_log_file(self._log_file_handler)
+                self._log_file_handler = None
+
+    async def _start(self) -> None:
+        """Start the worker and process tasks until it is shut down."""
         self._task_list = []
 
         if self._data.event_log_to_file and self._data.event_log_file is not None:
@@ -2026,6 +2101,48 @@ class Worker:
                 logger.error(f"Error in visibility renewal worker: {e}", exc_info=True)
                 await asyncio.sleep(1)
 
+    def _open_log_file(self, parsed_args: argparse.Namespace) -> None:
+        """Start writing log output to the file given by --worker-log-file or the environment.
+
+        The path is made absolute so that the task processes, which open the same file,
+        find it even if the task changes directory. Exits with status 1 if the level is
+        not a known level name, the file is the event log file, or the file cannot be
+        opened.
+
+        Parameters:
+            parsed_args: The parsed command line arguments.
+        """
+        log_file = parsed_args.worker_log_file or os.getenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE")
+        if not log_file:
+            return
+        level_name = parsed_args.worker_log_file_level or os.getenv(
+            "RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL", "DEBUG"
+        )
+        level_name = level_name.upper()
+        if level_name not in LOG_LEVEL_NAMES:
+            logger.error(
+                f"Invalid log file level {level_name!r}; use one of {', '.join(LOG_LEVEL_NAMES)}"
+            )
+            sys.exit(1)
+        log_file = os.path.abspath(log_file)
+        # Log lines among the event log's JSON records would make it unreadable. The
+        # event log may not be written to a file at all, but a log file that is the same
+        # file is surely a mistake either way.
+        if _same_file(log_file, _event_log_file_name(parsed_args)):
+            logger.error(
+                f"The log file {log_file} is also the event log file; choose another file "
+                "for --worker-log-file or --event-log-file"
+            )
+            sys.exit(1)
+        level = logging.getLevelNamesMapping()[level_name]
+        try:
+            self._log_file_handler = add_log_file(log_file, level)
+        except OSError as e:
+            logger.error(f"Cannot open log file {log_file}: {e}")
+            sys.exit(1)
+        self._data.log_file = log_file
+        self._data.log_file_level = level
+
     @staticmethod
     def _worker_process_main(
         worker_id: int,
@@ -2046,6 +2163,17 @@ class Worker:
             format=f"%(asctime)s - Process-{worker_id} - %(levelname)s - %(message)s",
         )
         logger = logging.getLogger(f"worker-{worker_id}")
+
+        # A spawned process starts with only the console handler, so the task's output
+        # reaches the log file only if this process opens the file too. Each record is
+        # appended in a single write, so the processes' lines do not split each other.
+        if worker_data.log_file is not None:
+            try:
+                add_log_file(worker_data.log_file, worker_data.log_file_level)
+            except OSError as e:
+                logger.warning(
+                    f"Worker #{worker_id}: Cannot open log file {worker_data.log_file}: {e}"
+                )
 
         # Apply the memory limit, if any, before running the task so the OS enforces it;
         # allocations beyond the limit fail and raise MemoryError

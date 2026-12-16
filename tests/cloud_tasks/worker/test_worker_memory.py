@@ -59,6 +59,7 @@ def _worker_data_mock(max_memory_gb: float | None) -> MagicMock:
     """Build a mock WorkerData with the given memory limit."""
     worker_data = MagicMock()
     worker_data.max_memory_allowed_per_task = max_memory_gb
+    worker_data.log_file = None
     worker_data.received_shutdown_request = False
     worker_data.received_termination_notice = False
     return worker_data
