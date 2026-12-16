@@ -38,6 +38,13 @@ All commands support these common options:
 --config CONFIG        Path to configuration file (optional if no configuration file is needed)
 --provider PROVIDER    Cloud provider (aws or gcp), overrides configuration file
 --verbose, -v          Enable verbose output (-v for INFO, -vv for DEBUG, default is WARNING)
+--log-file LOG_FILE    Also write log output to this file. An existing file is appended to,
+                       so a resumed run adds to the log of the run it resumes. The directory
+                       must already exist.
+--log-file-level LEVEL  Logging level for ``--log-file``: DEBUG, INFO, WARNING, ERROR, or
+                        CRITICAL (default DEBUG). It is independent of ``--verbose``, so the
+                        file can keep full detail while the console shows only warnings, or
+                        the other way around.
 
 
 .. _cli_job_specific_options:

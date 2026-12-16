@@ -3,7 +3,9 @@
 import datetime
 import logging
 import re
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1555,3 +1557,97 @@ def test_read_reply_accepts_a_piped_answer() -> None:
     """
     with patch("sys.stdin.isatty", return_value=False), patch("builtins.input", return_value="yes"):
         assert _read_reply("confirm: ") == "yes"
+
+
+@pytest.fixture
+def restore_root_logging() -> Iterator[None]:
+    """Restore the root logger's handlers, its level, and its handlers' levels afterward.
+
+    run_argv changes the console handler's level and may add a file handler.
+
+    Yields:
+        None.
+    """
+    root = logging.getLogger()
+    saved_level = root.level
+    saved_handlers = list(root.handlers)
+    saved_handler_levels = {handler: handler.level for handler in saved_handlers}
+    try:
+        yield
+    finally:
+        for handler in list(root.handlers):
+            if handler not in saved_handlers:
+                root.removeHandler(handler)
+                handler.close()
+        for handler in saved_handlers:
+            if handler not in root.handlers:
+                root.addHandler(handler)
+            handler.setLevel(saved_handler_levels[handler])
+        root.setLevel(saved_level)
+
+
+def test_run_argv_log_file_records_at_its_own_level(
+    tmp_path: Path, restore_root_logging: None
+) -> None:
+    """--log-file writes the run's log at --log-file-level while the console stays quiet.
+
+    The file is closed and detached when run_argv returns, so that a later invocation
+    without --log-file does not go on writing to it.
+    """
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    log_path = tmp_path / "cli.log"
+    seen: dict[str, int] = {}
+    root = logging.getLogger()
+
+    def failing_create_queue(*args: Any, **kwargs: Any) -> None:
+        by_name = {h.get_name(): h for h in root.handlers}
+        seen["file"] = by_name["rms_cloud_tasks_file"].level
+        seen["console"] = by_name["rms_cloud_tasks_console"].level
+        raise RuntimeError("no queue")
+
+    with patch("cloud_tasks.cli.create_queue", side_effect=failing_create_queue):
+        code = run_argv(
+            [
+                "show_queue",
+                "--config",
+                str(config_path),
+                "--provider",
+                "gcp",
+                "--log-file",
+                str(log_path),
+                "--log-file-level",
+                "info",
+            ]
+        )
+
+    assert code == 1
+    assert seen == {"file": logging.INFO, "console": logging.WARNING}
+    assert "rms_cloud_tasks_file" not in [h.get_name() for h in root.handlers]
+    log_text = log_path.read_text(encoding="utf-8")
+    assert f"INFO - Loading configuration from {config_path}" in log_text
+    assert "CRITICAL - Error connecting to queue: no queue" in log_text
+
+
+def test_run_argv_log_file_that_cannot_be_opened_exits_one(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], restore_root_logging: None
+) -> None:
+    """A log file in a directory that does not exist is reported, not a traceback."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    bad_path = tmp_path / "missing-dir" / "cli.log"
+
+    code = run_argv(
+        [
+            "show_queue",
+            "--config",
+            str(config_path),
+            "--provider",
+            "gcp",
+            "--log-file",
+            str(bad_path),
+        ]
+    )
+
+    assert code == 1
+    assert f"Cannot open log file {bad_path}" in capsys.readouterr().out

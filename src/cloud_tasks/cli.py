@@ -21,7 +21,13 @@ from prettytable import PrettyTable, TableStyle
 from tqdm import tqdm  # type: ignore[import-untyped]
 
 from .common.config import Config, load_config
-from .common.logging_config import configure_logging
+from .common.logging_config import (
+    LOG_LEVEL_NAMES,
+    add_log_file,
+    configure_logging,
+    remove_log_file,
+    set_console_log_level,
+)
 from .common.task_db import TaskDatabase
 from .common.time_utils import parse_utc, utc_now
 from .instance_manager import create_instance_manager
@@ -2609,6 +2615,18 @@ def add_common_args(
         default=0,
         help="Increase verbosity level (default is warning, -v for info, -vv or more for debug)",
     )
+    parser.add_argument(
+        "--log-file",
+        help="Also write log output to this file, appending if it exists; its level is set "
+        "separately with --log-file-level",
+    )
+    parser.add_argument(
+        "--log-file-level",
+        type=str.upper,
+        choices=LOG_LEVEL_NAMES,
+        default="DEBUG",
+        help="Logging level for --log-file, independent of --verbose (default: DEBUG)",
+    )
 
 
 def add_instance_pool_args(parser: argparse.ArgumentParser) -> None:
@@ -3214,6 +3232,7 @@ def run_argv(argv: list[str] | None = None) -> int:
     Returns:
         int: Exit code (0 on success; non-zero on failure or sys.exit).
     """
+    log_file_handler: logging.Handler | None = None
     try:
         parser = build_parser()
         args = parser.parse_args(argv)
@@ -3233,11 +3252,19 @@ def run_argv(argv: list[str] | None = None) -> int:
             args.verbose = 1
         if hasattr(args, "verbose"):
             if args.verbose == 0:
-                logging.getLogger().setLevel(logging.WARNING)
+                set_console_log_level(logging.WARNING)
             elif args.verbose == 1:
-                logging.getLogger().setLevel(logging.INFO)
+                set_console_log_level(logging.INFO)
             elif args.verbose > 1:
-                logging.getLogger().setLevel(logging.DEBUG)
+                set_console_log_level(logging.DEBUG)
+        if getattr(args, "log_file", None):
+            try:
+                log_file_handler = add_log_file(
+                    args.log_file, getattr(logging, args.log_file_level)
+                )
+            except OSError as e:
+                print(f"Cannot open log file {args.log_file}: {e}")
+                sys.exit(1)
 
         # Load configuration
         logger.info(f"Loading configuration from {args.config}")
@@ -3260,6 +3287,11 @@ def run_argv(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         print("\n\nOperation interrupted by user.")
         return 130
+    finally:
+        # A caller that invokes run_argv more than once must not have a later
+        # invocation keep writing to an earlier one's log file
+        if log_file_handler is not None:
+            remove_log_file(log_file_handler)
 
 
 def main() -> None:
