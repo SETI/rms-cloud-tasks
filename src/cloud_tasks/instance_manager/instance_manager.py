@@ -34,6 +34,18 @@ class ConstraintCheck(NamedTuple):
     prefer_larger: bool | None
 
 
+#: How many instance type names a message lists before summarizing the rest as a count
+_MAX_INSTANCE_TYPES_NAMED = 5
+
+
+class NoInstanceTypeError(ValueError):
+    """No instance type can be used for the job as it is configured.
+
+    This is a problem with the configuration, not a fault in the program, so it is
+    reported as a message, not a traceback.
+    """
+
+
 # Type aliases for get_instance_pricing return structure (instance_type -> region -> zone -> pricing_info)
 # PricingInfo may contain mixed metadata (prices, strings, etc.) so values are Any.
 PricingInfo = dict[str, Any]
@@ -305,6 +317,52 @@ class InstanceManager(ABC):
         if num_tasks <= 0:
             return float("inf")
         return float(price_info["total_price"]) / num_tasks
+
+    def _priced_boot_disk_types(self, constraints: dict[str, Any]) -> list[str]:
+        """Return the boot disk types that pricing looks up for these constraints.
+
+        Providers that price a single boot disk type, or that fill in a default,
+        override this so that messages name the setting pricing actually used.
+
+        Parameters:
+            constraints: The constraints given to get_instance_pricing.
+
+        Returns:
+            list[str]: The boot disk types, or an empty list if none were asked for.
+        """
+        boot_disk_types = constraints.get("boot_disk_types")
+        if isinstance(boot_disk_types, str):
+            return [boot_disk_types]
+        return list(boot_disk_types or [])
+
+    def _describe_unpriced_instance_types(
+        self, instance_types: dict[str, dict[str, Any]], constraints: dict[str, Any]
+    ) -> str:
+        """Say that instance types met the requirements but none of them could be priced.
+
+        Parameters:
+            instance_types: The instance types that met the requirements
+            constraints: The constraints, for the pricing model and boot disk types asked for
+
+        Returns:
+            str: A message naming how many instance types there were, a few of them, and
+            what they were priced for.
+        """
+        names = sorted(instance_types)
+        shown = ", ".join(names[:_MAX_INSTANCE_TYPES_NAMED])
+        if len(names) > _MAX_INSTANCE_TYPES_NAMED:
+            shown += f", and {len(names) - _MAX_INSTANCE_TYPES_NAMED} more"
+        pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
+        boot_disk_types = self._priced_boot_disk_types(constraints)
+        disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
+        region = getattr(self, "_region", None) or self.config.region
+        return (
+            f"{len(names)} instance type(s) meet the requirements ({shown}), but no "
+            f"{pricing_model} price was found for any of them in region {region}"
+            f"{disks}, so none can be chosen. The provider may not offer them on these "
+            "terms there; try other instance types or boot disk types, or run with -vv to "
+            "see which prices were missing"
+        )
 
     def _check_instance_constraints(
         self, instance_info: dict[str, Any], constraints: dict[str, Any] | None = None

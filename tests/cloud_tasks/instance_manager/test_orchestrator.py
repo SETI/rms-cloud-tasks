@@ -1625,3 +1625,37 @@ async def test_an_instance_without_a_zone_still_terminates(
     await orchestrator.terminate_all_instances()
 
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with("no-zone", None)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_instance_creation_is_one_line_with_the_traceback_at_debug(
+    orchestrator: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A zone with no capacity is routine: the error is one line, the traceback debug only."""
+    import logging
+
+    orchestrator._optimal_instance_info = {
+        "name": "n2-standard-4",
+        "boot_disk_type": "pd-balanced",
+        "boot_disk_iops": None,
+        "boot_disk_throughput": None,
+        "zone": "us-central1-*",
+        "boot_disk_gb": 10,
+    }
+    orchestrator._image_uri = "image"
+    orchestrator._instance_manager.start_instance = AsyncMock(
+        side_effect=RuntimeError("503 ZONE_RESOURCE_POOL_EXHAUSTED")
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        created = await orchestrator._create_instances(
+            1, "#!/bin/bash", asyncio.Semaphore(1), set()
+        )
+
+    assert created == []
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert [r.getMessage() for r in errors] == [
+        "Failed to start instance: 503 ZONE_RESOURCE_POOL_EXHAUSTED"
+    ]
+    assert errors[0].exc_info is None
+    assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)

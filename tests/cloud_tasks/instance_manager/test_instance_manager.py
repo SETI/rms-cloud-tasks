@@ -1075,3 +1075,55 @@ class TestBootDiskSizePerTask:
         # 8 vCPUs at 10 GB each is more than the 4 tasks at 10 GB each
         assert instance_manager._get_boot_disk_size(instance_info, constraints) == 80
         assert instance_manager._get_boot_disk_size(instance_info, {}) == 10
+
+
+class TestDescribeUnpricedInstanceTypes:
+    """Validates the message for instance types that qualify but have no price."""
+
+    def test_names_the_types_the_pricing_model_and_the_boot_disks(self) -> None:
+        """The message says how many types qualified, a few of them, and what was asked for."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-central1"
+        types: dict[str, dict[str, Any]] = {f"c4-standard-{n}": {} for n in (2, 4, 8, 16, 32, 48)}
+
+        message = manager._describe_unpriced_instance_types(
+            types, {"use_spot": True, "boot_disk_types": "pd-balanced"}
+        )
+
+        assert message.startswith(
+            "6 instance type(s) meet the requirements (c4-standard-16, c4-standard-2, "
+            "c4-standard-32, c4-standard-4, c4-standard-48, and 1 more), but no spot price "
+            "was found for any of them in region us-central1 with boot disk type(s) "
+            "pd-balanced, so none can be chosen."
+        )
+
+    def test_on_demand_without_boot_disk_types(self) -> None:
+        """Without boot disk types, the message doesn't mention them."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-east-1"
+
+        message = manager._describe_unpriced_instance_types({"m5.large": {}}, {})
+
+        assert "(m5.large), but no on-demand price was found" in message
+        assert "boot disk type(s)" not in message
+
+    def test_names_the_boot_disk_type_aws_pricing_used(self) -> None:
+        """For AWS the message names boot_disk_type, or the gp3 default, which pricing uses.
+
+        AWS pricing ignores boot_disk_types, so naming it would describe a setting that
+        had no effect.
+        """
+        from cloud_tasks.instance_manager.aws import AWSEC2InstanceManager
+
+        manager = AWSEC2InstanceManager.__new__(AWSEC2InstanceManager)
+        manager._region = "us-east-1"
+
+        set_type = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_type": "GP2", "boot_disk_types": ["io1"]}
+        )
+        default_type = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_types": ["io1"]}
+        )
+
+        assert "in region us-east-1 with boot disk type(s) gp2," in set_type
+        assert "in region us-east-1 with boot disk type(s) gp3," in default_type

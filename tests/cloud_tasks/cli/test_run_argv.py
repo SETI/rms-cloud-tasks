@@ -21,6 +21,7 @@ from cloud_tasks.cli import (
 from cloud_tasks.common.config import Config, GCPConfig, RunConfig
 from cloud_tasks.common.task_db import TaskDatabase
 from cloud_tasks.common.time_utils import utc_now
+from cloud_tasks.instance_manager.instance_manager import NoInstanceTypeError
 
 
 def test_build_parser_returns_parser() -> None:
@@ -429,6 +430,54 @@ def test_run_argv_run_no_task_file_exits_one(tmp_path: Path) -> None:
 
 
 # --- show_queue error and edge paths ---
+
+
+def test_run_argv_run_reports_no_instance_type_without_a_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A configuration that selects no instance type is one clear error, not two tracebacks."""
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("provider: gcp\ngcp:\n  job_id: test-job\n  project_id: test-project\n")
+    task_file = tmp_path / "tasks.json"
+    task_file.write_text('[{"task_id": "t1", "data": {}}]')
+    orchestrator = MagicMock()
+    orchestrator.start = AsyncMock(
+        side_effect=NoInstanceTypeError("No instance type meets requirements")
+    )
+    orchestrator.is_running = False
+    orchestrator.keepalive_abort_reason = None
+    event_monitor = MagicMock()
+    event_monitor.start = AsyncMock()
+
+    with (
+        patch(
+            "cloud_tasks.cli.load_queue_common",
+            new_callable=AsyncMock,
+            return_value=(MagicMock(), AsyncMock(), AsyncMock(), 1),
+        ),
+        patch("cloud_tasks.cli.InstanceOrchestrator", return_value=orchestrator),
+        patch("cloud_tasks.cli.EventMonitor", return_value=event_monitor),
+        patch("cloud_tasks.cli.run_event_monitoring_loop", new_callable=AsyncMock),
+        caplog.at_level(logging.INFO),
+    ):
+        code = run_argv(
+            [
+                "run",
+                "--config",
+                str(config_path),
+                "--provider",
+                "gcp",
+                "--task-file",
+                str(task_file),
+            ]
+        )
+
+    assert code == 1
+    fatal = [r for r in caplog.records if r.getMessage().startswith("Cannot run the job:")]
+    assert len(fatal) == 1
+    assert fatal[0].getMessage() == "Cannot run the job: No instance type meets requirements"
+    assert fatal[0].exc_info is None
+    assert not [r for r in caplog.records if r.exc_info is not None]
 
 
 def test_run_argv_show_queue_create_queue_raises_exits_one(
