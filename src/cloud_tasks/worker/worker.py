@@ -1734,58 +1734,64 @@ class Worker:
 
                 if tasks:
                     for task in tasks:
-                        if (
-                            self._data.received_shutdown_request
-                            or self._data.received_termination_notice
-                        ):
-                            # The notice or signal came while these were being received.
-                            # Give them back for a worker that is staying, rather than
-                            # start them here or hold them until they time out.
+                        async with self._process_ops_semaphore:
+                            # Checked holding the semaphore, which may have been waited for:
+                            # a notice or signal that came while these were being received,
+                            # or while this waited, means they are given back for a worker
+                            # that is staying, rather than started here or held until they
+                            # time out
+                            give_back = (
+                                self._data.received_shutdown_request
+                                or self._data.received_termination_notice
+                            )
+                            if not give_back:
+                                if self._task_skip_count is not None and self._task_skip_count > 0:
+                                    self._task_skip_count -= 1
+                                    logger.debug(f"Skipping task {task['task_id']}")
+                                    continue
+                                if self._tasks_remaining is not None:
+                                    if self._tasks_remaining <= 0:
+                                        break
+                                    self._tasks_remaining -= 1
+                                    logger.info("Remaining tasks: %d", self._tasks_remaining)
+
+                                # Start a new process for this task
+                                worker_id = self._next_worker_id
+                                self._next_worker_id += 1
+                                p = _TASK_PROCESS_CLASS(
+                                    target=self._worker_process_main,
+                                    args=(
+                                        worker_id,
+                                        self._user_worker_function,
+                                        self._data,
+                                        task["task_id"],  # Can't pass in task because it may
+                                        task["data"],  # have non-serializable fields
+                                        self._result_queue,
+                                    ),
+                                )
+                                p.daemon = True  # Guarantees exit when main process dies
+                                p.start()
+                                self._processes[worker_id] = {
+                                    "worker_id": worker_id,
+                                    "process": p,
+                                    "start_time": time.time(),
+                                    "last_renewal_time": time.time(),
+                                    "task": task,
+                                }
+                                logger.info(
+                                    f"Started single-task worker #{worker_id} (PID {p.pid})"
+                                )
+                                logger.debug(
+                                    f"Queued task {task['task_id']}, active tasks: "
+                                    f"{len(self._processes)}"
+                                )
+                        if give_back:
+                            # Outside the semaphore: returning it is a call to the queue
                             logger.info(
                                 f"Returning task {task['task_id']} to the queue unstarted, "
                                 "since the worker is shutting down"
                             )
                             await self._queue_retry_task_with_logging(task)
-                            continue
-                        if self._task_skip_count is not None and self._task_skip_count > 0:
-                            self._task_skip_count -= 1
-                            logger.debug(f"Skipping task {task['task_id']}")
-                            continue
-                        if self._tasks_remaining is not None:
-                            if self._tasks_remaining <= 0:
-                                break
-                            self._tasks_remaining -= 1
-                            logger.info("Remaining tasks: %d", self._tasks_remaining)
-
-                        async with self._process_ops_semaphore:
-                            # Start a new process for this task
-                            worker_id = self._next_worker_id
-                            self._next_worker_id += 1
-                            p = _TASK_PROCESS_CLASS(
-                                target=self._worker_process_main,
-                                args=(
-                                    worker_id,
-                                    self._user_worker_function,
-                                    self._data,
-                                    task["task_id"],  # Can't pass in task because it may have
-                                    task["data"],  # non-serializable fields
-                                    self._result_queue,
-                                ),
-                            )
-                            p.daemon = True  # Guarantees exit when main process dies
-                            p.start()
-                            self._processes[worker_id] = {
-                                "worker_id": worker_id,
-                                "process": p,
-                                "start_time": time.time(),
-                                "last_renewal_time": time.time(),
-                                "task": task,
-                            }
-                            logger.info(f"Started single-task worker #{worker_id} (PID {p.pid})")
-                            logger.debug(
-                                f"Queued task {task['task_id']}, active tasks: "
-                                f"{len(self._processes)}"
-                            )
                 else:
                     # If no tasks and using a local task file or function, we're done
                     if self._task_source is not None:

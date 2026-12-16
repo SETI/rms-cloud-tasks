@@ -307,6 +307,42 @@ async def test_feed_tasks_to_workers_returns_tasks_received_during_a_notice(even
 
 
 @pytest.mark.asyncio
+async def test_feed_tasks_to_workers_returns_a_task_when_a_notice_comes_during_its_wait() -> None:
+    """A notice that arrives while the feeder waits to start a task sends the task back.
+
+    Starting a task waits for the semaphore that guards the worker's processes, and
+    whatever holds it can take a while.
+    """
+    with patch.object(sys, "argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(lambda tid, data, w: (False, "done"))
+    worker._running = True
+    worker._data.num_simultaneous_tasks = 1
+    mock_queue = AsyncMock()
+    mock_queue.receive_tasks = AsyncMock(
+        return_value=[{"task_id": "t1", "data": {}, "ack_id": "ack-1"}]
+    )
+    worker._task_queue = mock_queue
+    real_sleep = asyncio.sleep
+
+    async def hold_semaphore() -> None:
+        async with worker._process_ops_semaphore:
+            await real_sleep(0.05)
+            # The notice arrives while the feeder waits for the semaphore
+            assert worker._data.termination_event is not None
+            worker._data.termination_event.set()
+
+    holder = asyncio.create_task(hold_semaphore())
+    await real_sleep(0)  # The holder takes the semaphore first
+    with patch("asyncio.sleep", side_effect=BreakLoopError("Break loop")):
+        with pytest.raises(BreakLoopError):
+            await worker._feed_tasks_to_workers()
+    await holder
+
+    assert worker._processes == {}
+    mock_queue.retry_task.assert_called_once_with("ack-1")
+
+
+@pytest.mark.asyncio
 async def test_feed_tasks_to_workers_sets_task_source_is_empty_when_factory_runs_out(
     mock_task_factory_empty,
 ) -> None:
