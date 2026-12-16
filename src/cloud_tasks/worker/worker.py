@@ -1979,26 +1979,26 @@ class Worker:
                     for worker_id, process_data in renewal_needed:
                         extension = max_visibility
                         try:
-                            if "reported" not in process_data:
-                                time_left = int(
-                                    self._data.max_runtime
-                                    - (current_time - process_data["start_time"])
-                                )
-                                if time_left <= 0:
-                                    # Task has exceeded max runtime, don't renew
-                                    continue
-                                extension = time_left + 10
-                            # A task whose result is waiting to be handled, after its event
-                            # could not be sent, is held for as long as the queue allows, so
-                            # that no other worker runs it meanwhile
-
                             async with self._process_ops_semaphore:
-                                # Rechecked, and renewed, holding the semaphore: meanwhile the
-                                # task may have been handled, and its message acknowledged or
-                                # given back, which an extension must not follow. The result
-                                # handler holds it while it does that.
+                                # Rechecked, and decided, holding the semaphore: while this
+                                # waited for it the task may have been handled, and its message
+                                # acknowledged or given back, which an extension must not
+                                # follow, or have finished with a result that is now waiting
+                                # to be handled. The result handler holds it while it does that.
                                 if self._processes.get(worker_id) is not process_data:
                                     continue
+                                # A task whose result is waiting to be handled, after its
+                                # event could not be sent, is held for as long as the queue
+                                # allows, so that no other worker runs it meanwhile
+                                if "reported" not in process_data:
+                                    time_left = int(
+                                        self._data.max_runtime
+                                        - (time.time() - process_data["start_time"])
+                                    )
+                                    if time_left <= 0:
+                                        # Task has exceeded max runtime, don't renew
+                                        continue
+                                    extension = time_left + 10
                                 # extend_message_visibility will automatically clip
                                 # to the maximum value allowed
                                 await self._task_queue.extend_message_visibility(

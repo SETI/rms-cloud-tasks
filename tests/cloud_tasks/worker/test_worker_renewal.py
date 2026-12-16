@@ -735,11 +735,9 @@ async def test_direct_visibility_renewal_worker_renews_when_due(mock_worker_func
             mock_queue.extend_message_visibility.assert_called_once()
             call_args = mock_queue.extend_message_visibility.call_args[0]
             assert call_args[0] == "ack1"
-            # time_left + 10: current_time may be t0 or t0+15 depending on time.time() order
-            expected = (
-                int(3600 - (t0 + 15 - (t0 + 10))) + 10,
-                int(3600 - (t0 - (t0 + 10))) + 10,
-            )
+            # time_left + 10, with time_left measured when the renewal is made: t0, t0 + 15,
+            # or t0 + 20, depending on how many of the times others (such as logging) use
+            expected = tuple(int(3600 - (now - (t0 + 10))) + 10 for now in (t0, t0 + 15, t0 + 20))
             assert call_args[1] in expected, f"expected one of {expected}, got {call_args[1]}"
 
 
@@ -1033,5 +1031,61 @@ async def test_visibility_renewal_skips_a_task_handled_meanwhile(
     with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
         with patch("asyncio.sleep", side_effect=stop):
             await worker._visibility_renewal_worker()
+
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
+
+
+@pytest.mark.asyncio
+async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """A task that reports its result while its renewal waits gets the full extension.
+
+    It was picked for renewal while running, near its max_runtime; by the time the
+    semaphore is free its result is waiting to be handled, and a renewal cut short to
+    its runtime would let its message reach another worker.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    mock_queue = AsyncMock()
+    mock_queue.get_max_visibility_timeout = MagicMock(return_value=1000)
+    worker._task_queue = mock_queue
+    now = 1_000_000.0
+    ticks = [now]
+
+    def clock() -> float:
+        ticks[0] += 101
+        return ticks[0]
+
+    mock_process = MagicMock()
+    mock_process.is_alive.return_value = True
+    process_data: dict[str, Any] = {
+        "worker_id": 1,
+        "process": mock_process,
+        "last_renewal_time": now - 10_000,
+        "task": {"task_id": "t1", "ack_id": "ack-1"},
+    }
+    worker._processes = {1: process_data}
+    real_acquire = worker._process_ops_semaphore.acquire
+    acquisitions = [0]
+
+    async def acquire() -> bool:
+        acquisitions[0] += 1
+        if acquisitions[0] == 2:
+            # While the renewal waits, the task finishes and its result is kept
+            process_data["reported"] = (False, "done")
+        return await real_acquire()
+
+    async def stop(delay: float) -> None:
+        worker._running = False
+
+    with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
+        # Started so that its runtime is nearly used up when it is picked for renewal
+        worker._data.max_runtime = 1000
+        process_data["start_time"] = now + 202 - 990
+        with patch.object(worker._process_ops_semaphore, "acquire", side_effect=acquire):
+            with patch("asyncio.sleep", side_effect=stop):
+                await worker._visibility_renewal_worker()
 
     mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
