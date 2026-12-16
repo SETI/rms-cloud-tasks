@@ -36,12 +36,32 @@ from ..common.logging_config import (
     LOG_LEVEL_NAMES,
     add_log_file,
     configure_logging,
+    remove_log_file,
     set_console_log_level,
 )
 from ..common.time_utils import utc_now_iso
 from ..queue_manager import QueueManager, create_queue
 
 MP_CTX = multiprocessing.get_context("spawn")
+
+#: The event log file used when --event-log-file and its environment variable are not set
+_DEFAULT_EVENT_LOG_FILE = "events.log"
+
+
+def _event_log_file_name(parsed_args: argparse.Namespace) -> str:
+    """Return the event log file named by --event-log-file, the environment, or default.
+
+    Parameters:
+        parsed_args: The parsed command line arguments.
+
+    Returns:
+        The event log file's name, as given.
+    """
+    return (
+        parsed_args.event_log_file
+        or os.getenv("RMS_CLOUD_TASKS_EVENT_LOG_FILE")
+        or _DEFAULT_EVENT_LOG_FILE
+    )
 
 
 # Type aliases for multiprocessing objects
@@ -512,7 +532,9 @@ class Worker:
         self._data = WorkerData()
         self._data.args = parsed_args
 
-        # Open the log file before logging the configuration, so that the file has it too
+        # Open the log file before logging the configuration, so that the file has it too.
+        # start() closes it when it returns.
+        self._log_file_handler: logging.Handler | None = None
         self._open_log_file(parsed_args)
 
         logger.info("Configuration:")
@@ -632,11 +654,7 @@ class Worker:
         logger.info(f"  Event log to file: {self._data.event_log_to_file}")
 
         # Get event log file from args or environment variable
-        self._data.event_log_file = parsed_args.event_log_file or os.getenv(
-            "RMS_CLOUD_TASKS_EVENT_LOG_FILE"
-        )
-        if not self._data.event_log_file:
-            self._data.event_log_file = "events.log"
+        self._data.event_log_file = _event_log_file_name(parsed_args)
         logger.info(f"  Event log file: {self._data.event_log_file}")
 
         self._data.event_log_to_queue = parsed_args.event_log_to_queue
@@ -1127,7 +1145,20 @@ class Worker:
             await asyncio.sleep(1)
 
     async def start(self) -> None:
-        """Start the worker and begin processing tasks."""
+        """Start the worker and process tasks until it is shut down.
+
+        The log file given by --worker-log-file, if any, is closed when this returns, so
+        that logging by whatever runs afterwards in this process doesn't go to it.
+        """
+        try:
+            await self._start()
+        finally:
+            if self._log_file_handler is not None:
+                remove_log_file(self._log_file_handler)
+                self._log_file_handler = None
+
+    async def _start(self) -> None:
+        """Start the worker and process tasks until it is shut down."""
         self._task_list = []
 
         if self._data.event_log_to_file and self._data.event_log_file is not None:
@@ -1789,7 +1820,8 @@ class Worker:
 
         The path is made absolute so that the task processes, which open the same file,
         find it even if the task changes directory. Exits with status 1 if the level is
-        not a known level name or the file cannot be opened.
+        not a known level name, the file is the event log file, or the file cannot be
+        opened.
 
         Parameters:
             parsed_args: The parsed command line arguments.
@@ -1807,9 +1839,18 @@ class Worker:
             )
             sys.exit(1)
         log_file = os.path.abspath(log_file)
+        # Log lines among the event log's JSON records would make it unreadable. The
+        # event log may not be written to a file at all, but a log file of the same name
+        # is surely a mistake either way.
+        if log_file == os.path.abspath(_event_log_file_name(parsed_args)):
+            logger.error(
+                f"The log file {log_file} is also the event log file; choose another file "
+                "for --worker-log-file or --event-log-file"
+            )
+            sys.exit(1)
         level = logging.getLevelNamesMapping()[level_name]
         try:
-            add_log_file(log_file, level)
+            self._log_file_handler = add_log_file(log_file, level)
         except OSError as e:
             logger.error(f"Cannot open log file {log_file}: {e}")
             sys.exit(1)

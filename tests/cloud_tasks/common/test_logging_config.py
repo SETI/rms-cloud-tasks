@@ -4,13 +4,16 @@ Tests for cloud_tasks.common.logging_config: MicrosecondFormatter and configure_
 
 import io
 import logging
+import os
 import re
 from collections.abc import Generator
 from pathlib import Path
 from typing import TypedDict
+from unittest.mock import patch
 
 import pytest
 
+from cloud_tasks.common import logging_config
 from cloud_tasks.common.logging_config import (
     MicrosecondFormatter,
     add_log_file,
@@ -131,8 +134,10 @@ def preserve_logging_state() -> Generator[None, None, None]:
         and _restore_logging_state to preserve and restore the saved state.
     """
     state = _save_logging_state()
+    console_level_without_handler = logging_config._console_level_without_handler
     yield
     _restore_logging_state(state)
+    logging_config._console_level_without_handler = console_level_without_handler
 
 
 def test_configure_logging(preserve_logging_state: None) -> None:
@@ -384,3 +389,68 @@ def test_remove_log_file_detaches_and_closes_it(
     assert root.level == logging.WARNING
     assert isinstance(handler, logging.FileHandler)
     assert handler.stream is None
+
+
+@pytest.mark.parametrize(
+    ("file_level", "root_with_file"),
+    [(logging.DEBUG, logging.DEBUG), (logging.ERROR, logging.INFO)],
+    ids=["verbose-file", "quiet-file"],
+)
+def test_replaced_console_keeps_its_level_as_log_files_come_and_go(
+    preserve_logging_state: None, tmp_path: Path, file_level: int, root_with_file: int
+) -> None:
+    """The console level asked for after the handler was replaced outlasts a log file.
+
+    A quieter file no longer hides the console's INFO records, and removing a file puts
+    the root back at the console level rather than leaving it at the file's.
+    """
+    root = configure_logging(level=logging.WARNING)
+    root.handlers = [logging.StreamHandler(io.StringIO())]
+    set_console_log_level(logging.INFO)
+
+    handler = add_log_file(tmp_path / "run.log", file_level)
+    assert root.level == root_with_file
+
+    remove_log_file(handler)
+    assert root.level == logging.INFO
+
+
+def test_configure_logging_forgets_the_replaced_console_level(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """Once configure_logging installs its console handler again, that handler's level rules."""
+    root = configure_logging(level=logging.WARNING)
+    root.handlers = [logging.StreamHandler(io.StringIO())]
+    set_console_log_level(logging.DEBUG)
+
+    configure_logging(level=logging.WARNING)
+    remove_log_file(add_log_file(tmp_path / "run.log", logging.ERROR))
+
+    assert root.level == logging.WARNING
+
+
+def test_log_file_writes_each_record_in_one_write(
+    preserve_logging_state: None, tmp_path: Path
+) -> None:
+    """A record longer than any write buffer reaches the file in a single write.
+
+    Task processes append to the same file, and a record written in pieces could have
+    another process's line land in the middle of it.
+    """
+    configure_logging(level=logging.WARNING)
+    log_path = tmp_path / "run.log"
+    handler = add_log_file(log_path, logging.DEBUG)
+    long_message = "x" * 100_000
+    real_write = os.write
+    writes: list[int] = []
+
+    def counting_write(fd: int, data: bytes) -> int:
+        writes.append(len(data))
+        return real_write(fd, data)
+
+    with patch("cloud_tasks.common.logging_config.os.write", side_effect=counting_write):
+        logging.getLogger("test_log_file").debug(long_message)
+    remove_log_file(handler)
+
+    assert len(writes) == 1
+    assert log_path.read_text(encoding="utf-8").endswith(f"DEBUG - {long_message}\n")

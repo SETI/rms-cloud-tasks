@@ -39,6 +39,17 @@ def run_in_tmp_dir(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.chdir(tmp_path)
 
 
+@pytest.fixture(autouse=True)
+def no_ambient_log_file_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Remove any worker log file settings the environment running the tests has.
+
+    Every Worker reads them, so a setting in the environment would send any worker
+    test's output to that file, or make the worker exit over a bad path or level.
+    """
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE", raising=False)
+    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL", raising=False)
+
+
 @pytest.fixture
 def restore_root_logging() -> Generator[logging.Logger, None, None]:
     """Yield the root logger, then undo any handler and level changes made to it.

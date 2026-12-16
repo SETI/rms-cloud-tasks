@@ -6,7 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -16,13 +16,6 @@ from cloud_tasks.worker.worker import Worker, WorkerData
 WorkerFunction = Callable[[str, dict[str, Any], WorkerData], tuple[bool, str]]
 
 _BASE_ARGV = ["worker.py", "--provider", "AWS", "--job-id", "test-job"]
-
-
-@pytest.fixture(autouse=True)
-def no_ambient_log_file_settings(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Remove any worker log file settings the environment running the tests has."""
-    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE", raising=False)
-    monkeypatch.delenv("RMS_CLOUD_TASKS_WORKER_LOG_FILE_LEVEL", raising=False)
 
 
 def _log_files(root: logging.Logger) -> list[tuple[str, int]]:
@@ -118,8 +111,14 @@ def test_worker_without_a_log_file(
             "Invalid log file level 'LOUD'",
         ),
         (["--worker-log-file", "missing-dir/worker.log"], {}, "Cannot open log file"),
+        (["--worker-log-file", "events.log"], {}, "is also the event log file"),
+        (
+            ["--worker-log-file", "run.jsonl"],
+            {"RMS_CLOUD_TASKS_EVENT_LOG_FILE": "run.jsonl"},
+            "is also the event log file",
+        ),
     ],
-    ids=["bad-level", "unopenable-file"],
+    ids=["bad-level", "unopenable-file", "default-event-log", "named-event-log"],
 )
 def test_worker_exits_on_a_bad_log_file_setting(
     mock_worker_function: WorkerFunction,
@@ -130,7 +129,11 @@ def test_worker_exits_on_a_bad_log_file_setting(
     env: dict[str, str],
     message: str,
 ) -> None:
-    """A level that is not a level name, or a file that cannot be opened, exits with 1."""
+    """A bad level, an unopenable file, or the event log file exits with 1.
+
+    Log lines written to the event log file would make it unreadable as JSON lines, so
+    that file is not opened at all.
+    """
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(sys, "argv", _BASE_ARGV + argv)
@@ -140,6 +143,34 @@ def test_worker_exits_on_a_bad_log_file_setting(
 
     assert exc_info.value.code == 1
     assert message in caplog.text
+    assert _log_files(restore_root_logging) == []
+    assert not Path("events.log").exists()
+    assert not Path("run.jsonl").exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", [None, SystemExit(1)], ids=["returns", "exits"])
+async def test_worker_closes_its_log_file_when_it_finishes(
+    mock_worker_function: WorkerFunction,
+    restore_root_logging: logging.Logger,
+    monkeypatch: pytest.MonkeyPatch,
+    ending: BaseException | None,
+) -> None:
+    """The log file is detached when start() ends, so later logging doesn't go to it."""
+    monkeypatch.setattr(sys, "argv", [*_BASE_ARGV, "--worker-log-file", "worker.log"])
+    worker = Worker(mock_worker_function)
+    assert len(_log_files(restore_root_logging)) == 1
+    monkeypatch.setattr(worker, "_start", AsyncMock(side_effect=ending))
+
+    if ending is None:
+        await worker.start()
+    else:
+        with pytest.raises(SystemExit):
+            await worker.start()
+
+    assert _log_files(restore_root_logging) == []
+    logging.getLogger("after_the_worker").warning("unrelated message")
+    assert "unrelated message" not in Path("worker.log").read_text()
 
 
 def _logging_worker_function(

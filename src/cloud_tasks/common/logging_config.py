@@ -72,6 +72,33 @@ LOG_LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 _CONSOLE_HANDLER_NAME = "rms_cloud_tasks_console"
 _FILE_HANDLER_NAME = "rms_cloud_tasks_file"
 
+# The console level set_console_log_level was last asked for when configure_logging's
+# console handler had been replaced, so that the root logger keeps passing what the
+# console wants however log files come and go; None if it hasn't been asked
+_console_level_without_handler: int | None = None
+
+
+class _AppendingFileHandler(logging.FileHandler):
+    """A file handler that appends each record to the file in a single write.
+
+    The worker and its task processes all append to the same log file. A buffered write
+    of a long record, such as one with a traceback, can reach the file in pieces, and
+    another process's line can land between them. A single write to a file opened for
+    appending keeps the record whole on POSIX systems; Windows makes no such promise
+    for writes from different processes.
+    """
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            data = (self.format(record) + self.terminator).encode(
+                self.encoding or "utf-8", errors="backslashreplace"
+            )
+            if self.stream is None:
+                self.stream = self._open()
+            os.write(self.stream.fileno(), data)
+        except Exception:
+            self.handleError(record)
+
 
 def _find_handler(name: str) -> logging.Handler | None:
     """Return the root logger's handler with the given name, or None."""
@@ -81,23 +108,21 @@ def _find_handler(name: str) -> logging.Handler | None:
     return None
 
 
-def _update_root_level(console_level: int | None = None) -> None:
+def _update_root_level() -> None:
     """Set the root logger to the most verbose level any of our handlers wants.
 
     Each handler filters to its own level, but a record the root logger drops never
     reaches any handler, so the root must pass everything the most verbose one needs.
     A handler at NOTSET accepts every record, so it counts as the most verbose level.
-
-    Parameters:
-        console_level: The console level to use when configure_logging's console
-            handler is not attached (for example, because a caller replaced it).
+    If configure_logging's console handler has been replaced, the console level last
+    given to set_console_log_level stands in for it.
     """
     levels = []
     console_handler = _find_handler(_CONSOLE_HANDLER_NAME)
     if console_handler is not None:
         levels.append(console_handler.level)
-    elif console_level is not None:
-        levels.append(console_level)
+    elif _console_level_without_handler is not None:
+        levels.append(_console_level_without_handler)
     file_handler = _find_handler(_FILE_HANDLER_NAME)
     if file_handler is not None:
         levels.append(file_handler.level)
@@ -144,6 +169,10 @@ def configure_logging(
 
     formatter = MicrosecondFormatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT)
 
+    # The console handler added below governs the console again
+    global _console_level_without_handler
+    _console_level_without_handler = None
+
     # Configure the root logger
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
@@ -167,15 +196,20 @@ def configure_logging(
 def set_console_log_level(level: int) -> None:
     """Change the level of the console output, leaving any log file's level alone.
 
+    If configure_logging's console handler has been replaced, the root logger is kept at
+    this level, or lower if a log file needs more, from now on. A replacement handler
+    that sets no level of its own then also shows what a more verbose log file needs;
+    give it a level to keep the two apart.
+
     Parameters:
         level: The new console logging level.
     """
+    global _console_level_without_handler
     handler = _find_handler(_CONSOLE_HANDLER_NAME)
     if handler is None:
-        # Whatever replaced the console handler is governed by the root level
-        _update_root_level(console_level=level)
-        return
-    handler.setLevel(level)
+        _console_level_without_handler = level
+    else:
+        handler.setLevel(level)
     _update_root_level()
 
 
@@ -202,7 +236,7 @@ def add_log_file(path: str | os.PathLike[str], level: int = logging.DEBUG) -> lo
         root_logger.removeHandler(old_handler)
         old_handler.close()
 
-    file_handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    file_handler = _AppendingFileHandler(path, mode="a", encoding="utf-8")
     file_handler.set_name(_FILE_HANDLER_NAME)
     file_handler.setFormatter(MicrosecondFormatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
     file_handler.setLevel(level)
