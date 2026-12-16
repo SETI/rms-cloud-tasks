@@ -1548,7 +1548,7 @@ class Worker:
                     # Sending it can fail for the same reason as the event above. Keep
                     # handling results regardless: a result kept after its event failed is
                     # handled again on the next pass.
-                    logger.error(f"Could not send a non_fatal_exception event: {log_error}")
+                    logger.exception(f"Could not send a non_fatal_exception event: {log_error}")
                 await asyncio.sleep(1)  # Wait a bit longer on error
 
     async def _wait_for_shutdown(self, interval: float = 0.5) -> None:
@@ -1964,10 +1964,14 @@ class Worker:
                                 current_time - process_data["last_renewal_time"]
                             )
 
-                            # Renew if we haven't renewed recently and the task is still running,
-                            # or has finished with a result that is waiting to be handled
-                            if time_since_last_renewal >= when_to_renew and (
-                                "reported" in process_data or process_data["process"].is_alive()
+                            # Renew if the task has finished with a result that is waiting to
+                            # be handled, at every check: what was granted last may have been
+                            # cut short to its max_runtime, and its message must not be handed
+                            # out meanwhile. Otherwise renew if we haven't renewed recently and
+                            # the task is still running.
+                            if "reported" in process_data or (
+                                time_since_last_renewal >= when_to_renew
+                                and process_data["process"].is_alive()
                             ):
                                 renewal_needed.append((worker_id, process_data))
 

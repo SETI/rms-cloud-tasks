@@ -945,14 +945,16 @@ async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
     """A task whose result is waiting to be handled keeps its message hidden.
 
     Its process has exited and it is past max_runtime, which would normally end renewal,
-    but until its result is handled another worker must not get the task.
+    but until its result is handled another worker must not get the task. It is renewed
+    at every check, even though it was renewed recently: that renewal may have been cut
+    short to its max_runtime.
     """
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
         worker = Worker(mock_worker_function)
     worker._running = True
     worker._data.max_runtime = 300
     mock_queue = AsyncMock()
-    mock_queue.get_max_visibility_timeout = MagicMock(return_value=100)
+    mock_queue.get_max_visibility_timeout = MagicMock(return_value=1000)
     worker._task_queue = mock_queue
     mock_process = MagicMock()
     mock_process.is_alive.return_value = False
@@ -962,17 +964,18 @@ async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
             "worker_id": 1,
             "process": mock_process,
             "start_time": now - 1000,
-            "last_renewal_time": now - 1000,
+            "last_renewal_time": now,
             "task": {"task_id": "t1", "ack_id": "ack-1"},
             "reported": (False, "done"),
         }
     }
-    # Every look at the clock is 20 seconds after the one before, past the renewal
-    # interval of 10 seconds, whoever else (such as logging) also looks
+    # Every look at the clock is 101 seconds after the one before, past the check interval
+    # of 100 seconds, whoever else (such as logging) also looks; the first check comes well
+    # before the 500 seconds after which a running task would be renewed
     ticks = [now]
 
     def clock() -> float:
-        ticks[0] += 20
+        ticks[0] += 101
         return ticks[0]
 
     async def stop(delay: float) -> None:
@@ -982,4 +985,4 @@ async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
         with patch("asyncio.sleep", side_effect=stop):
             await worker._visibility_renewal_worker()
 
-    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 100)
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
