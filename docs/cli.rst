@@ -228,6 +228,11 @@ options in the configuration file (see :ref:`config_worker_and_manage_pool_optio
 --keepalive-timeout SECONDS            How long to wait after a keep-alive event for the next one
                                        before declaring the instance crashed and terminating it;
                                        0 disables the check (defaults to 300)
+--keepalive-max-startup-failures N     How many instances in a row may fail to send their first
+                                       keep-alive event, with no instance starting successfully
+                                       in between, before all instances are terminated and the
+                                       job is aborted; 0 means no limit (defaults to 3 for each
+                                       instance in the largest pool seen, and at least 10)
 
 
 .. _cli_information_commands:

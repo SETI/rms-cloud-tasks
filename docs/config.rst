@@ -342,7 +342,16 @@ Options to specify the worker process and run process
   the job is aborted. An instance that is still starting when this timeout passes (it
   never finished booting, so it never ran the startup script) is assumed to be wedged
   in the provider: it is terminated and replaced if needed, and it does not count
-  toward the decision to abort the job.
+  toward the decision to abort the job. Replacements are limited by
+  ``keepalive_max_startup_failures``.
+* ``keepalive_max_startup_failures``: How many instances in a row may be terminated for
+  missing ``keepalive_startup_timeout``, whether they were wedged in the provider or booted
+  and stayed silent, with no instance sending its first keep-alive in between. When this
+  many have failed, every new instance is evidently failing to start, for example because
+  the startup script stopped working partway through the job or the provider cannot start
+  the instance type: all instances are terminated and the job is aborted, rather than
+  replaced forever. Defaults to 3 for each instance in the largest pool seen, and at least
+  10; 0 means no limit.
 * ``keepalive_timeout``: How long in seconds to wait after a keep-alive event for the next
   one from the same instance (defaults to 300; 0 disables the check). An instance that
   exceeds this timeout is assumed to have crashed and is terminated; a replacement will be

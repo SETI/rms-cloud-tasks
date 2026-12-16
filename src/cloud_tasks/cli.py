@@ -2690,6 +2690,14 @@ def add_instance_pool_args(parser: argparse.ArgumentParser) -> None:
         "the instance crashed and terminating it; 0 disables the check (default: 300)",
     )
     parser.add_argument(
+        "--keepalive-max-startup-failures",
+        type=int,
+        help="How many instances in a row may fail to send their first keep-alive event, "
+        "with no instance starting successfully in between, before all instances are "
+        "terminated and the job is aborted; 0 means no limit (default: 3 for each instance "
+        "in the largest pool seen, and at least 10)",
+    )
+    parser.add_argument(
         "--retry-on-exit",
         action="store_true",
         default=None,

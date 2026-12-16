@@ -59,6 +59,11 @@ class InstanceOrchestrator:
     _DEFAULT_KEEPALIVE_STARTUP_TIMEOUT = 600.0
     # How long to wait after a keep-alive event for the next one
     _DEFAULT_KEEPALIVE_TIMEOUT = 300.0
+    # Without a configured keepalive_max_startup_failures, the job is aborted after this
+    # many startup failures in a row for each instance in the largest pool seen, and
+    # after no fewer than _MIN_DEFAULT_MAX_STARTUP_FAILURES
+    _DEFAULT_MAX_STARTUP_FAILURES_PER_INSTANCE = 3
+    _MIN_DEFAULT_MAX_STARTUP_FAILURES = 10
     # How often to check for overdue keep-alive events; each check lists the job's
     # instances, so this is kept coarse (the timeouts are minutes) to limit the extra
     # provider API load on top of the scaling loop's own instance listing
@@ -170,6 +175,20 @@ class InstanceOrchestrator:
         self._keepalive_task: asyncio.Task[None] | None = None
         # Set when keep-alive monitoring determined no instance ever started properly
         self._keepalive_abort_reason: str | None = None
+        # The most startup failures in a row before the job is aborted; None for the
+        # default, which depends on the size of the pool, and 0 for no limit
+        self._keepalive_max_startup_failures: int | None = (
+            self._run_config.keepalive_max_startup_failures
+        )
+        # Instances terminated for never sending their first keep-alive since an instance
+        # last sent one: those wedged in the provider's starting state, and those that
+        # booted and stayed silent. Without a limit on these, a startup script that stops
+        # working partway through a job, or a provider that never boots an instance,
+        # would have the pool replaced forever, an instance at a time.
+        self._startup_failures_wedged = 0
+        self._startup_failures_silent = 0
+        # The most running or starting instances the keep-alive monitor has seen at once
+        self._largest_pool_seen = 0
         # Instances this orchestrator has terminated. A worker can send a keep-alive
         # moments before its instance goes away, and that event can arrive after the
         # termination; taking it at face value would put a dead instance back into the
@@ -371,6 +390,10 @@ class InstanceOrchestrator:
             return
         if instance_id not in self._keepalive_last_heard:
             self._logger.info(f"Received first keep-alive event from instance '{instance_id}'")
+            # An instance has started successfully, so the startup failures before it were
+            # not every new instance failing
+            self._startup_failures_wedged = 0
+            self._startup_failures_silent = 0
         self._logger.debug(f"Keep-alive from instance '{instance_id}' (sent at {timestamp})")
         self._keepalive_last_heard[instance_id] = time.time()
         self._keepalive_ever_heard = True
@@ -785,6 +808,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
           starting at that point never booted, so it is assumed to be wedged in the
           provider: it is terminated (the scaling loop replaces it if needed) and does
           not count toward the decision to abort the job.
+        - keepalive_max_startup_failures: How many instances in a row may be terminated
+          for missing the startup timeout, wedged or not, with no instance sending its
+          first keep-alive in between. When it is reached the job is aborted
+          (keepalive_abort_reason is set), since every new instance is failing to start.
         - keepalive_timeout: How long after the most recent keep-alive event from an
           instance we wait for the next one. If it is exceeded the instance is assumed
           to have crashed and is terminated; the scaling loop will start a replacement
@@ -798,6 +825,7 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             for instance in instances
             if instance["state"] in ("running", "starting")
         }
+        self._largest_pool_seen = max(self._largest_pool_seen, len(active))
 
         # Drop tracking for instances that no longer exist (terminated by us, by the
         # scaling loop, or externally)
@@ -836,19 +864,22 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         # and leave it out of the decision below about aborting the job, which would
         # otherwise blame the startup script for a capacity or provider problem.
         wedged = [(i, s) for i, s in startup_overdue if i["state"] == "starting"]
-        for instance, silent_for in wedged:
-            if not self._still_awaiting_first_keepalive(instance["id"]):
-                # While an earlier termination was being awaited it booted and sent its
-                # first keep-alive, or it was restarted with a fresh startup window; it
-                # is no longer wedged, and stays in the pool
-                continue
+        # Crashed instances were terminated above, with awaits, and meanwhile an instance
+        # may have booted and sent its first keep-alive, or been restarted with a fresh
+        # startup window; it is no longer wedged, and stays in the pool
+        wedged_now = [(i, s) for i, s in wedged if self._still_awaiting_first_keepalive(i["id"])]
+        for instance, silent_for in wedged_now:
             self._logger.warning(
                 f"Instance '{instance['id']}' is still starting {silent_for:.0f} seconds after "
                 f"it was first seen (limit {self._keepalive_startup_timeout:.0f}); assuming "
                 "it is wedged and terminating it"
             )
-            await self._terminate_keepalive_instance(instance)
             del active[instance["id"]]
+        self._startup_failures_wedged += await self._terminate_keepalive_instances(
+            [instance for instance, _ in wedged_now]
+        )
+        if await self._abort_if_too_many_startup_failures():
+            return
         # The terminations above were awaited, and an instance may have sent its first
         # keep-alive or been restarted meanwhile; it is no longer a startup failure
         startup_overdue = [
@@ -863,19 +894,19 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         if self._keepalive_ever_heard:
             # Other instances have started successfully, so the startup script works;
             # only these specific instances failed. Terminate them and let the scaling
-            # loop start replacements if needed.
+            # loop start replacements if needed, unless so many have failed in a row
+            # that the script, or the provider, is evidently failing every new instance.
             for instance, silent_for in startup_overdue:
-                if not self._still_awaiting_first_keepalive(instance["id"]):
-                    # It sent its first keep-alive, or was restarted, while an earlier
-                    # termination was being awaited
-                    continue
                 self._logger.warning(
                     f"Instance '{instance['id']}' has not sent its first keep-alive event "
                     f"{silent_for:.0f} seconds after starting "
                     f"(limit {self._keepalive_startup_timeout:.0f}); "
                     "assuming it failed to start and terminating it"
                 )
-                await self._terminate_keepalive_instance(instance)
+            self._startup_failures_silent += await self._terminate_keepalive_instances(
+                [instance for instance, _ in startup_overdue]
+            )
+            await self._abort_if_too_many_startup_failures()
             return
 
         # No instance has ever sent a keep-alive event
@@ -888,12 +919,17 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             # being created is then listed, and none can be created between the decision
             # and the terminations.
             async with self._instance_creation_lock:
-                replaced_ids = {i["id"] for i, _ in wedged}
+                # A wedged instance doesn't count, whether it was deleted or its deletion
+                # failed. One restarted meanwhile has had its startup clock cleared and
+                # does count: it may yet boot and run the startup script.
+                still_wedged = {
+                    i["id"] for i, _ in wedged if self._still_awaiting_first_keepalive(i["id"])
+                }
                 pool = {
                     instance["id"]
                     for instance in await self.list_job_instances()
                     if instance["state"] in ("running", "starting")
-                    and instance["id"] not in replaced_ids
+                    and instance["id"] not in still_wedged
                     and instance["id"] not in self._deleted_instances
                 }
                 if self._keepalive_ever_heard:
@@ -909,15 +945,11 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 if num_overdue > 0 and num_overdue == num_active:
                     # Every instance failed to start; the startup script is probably
                     # broken. Terminate everything and abort the job.
-                    self._keepalive_abort_reason = (
+                    await self._abort_job_locked(
                         f"No keep-alive event was received from any of the {num_active} "
                         f"instance(s) within {self._keepalive_startup_timeout:.0f} seconds "
                         "of startup; the startup script is probably broken"
                     )
-                    self._logger.error(self._keepalive_abort_reason)
-                    self._logger.error("Terminating all instances and aborting the job")
-                    await self._terminate_all_instances_locked()
-                    self._running = False
                     return
         if num_overdue > 0:
             # Some instances are still within their startup window. Don't terminate
@@ -931,11 +963,85 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 "to abort the job"
             )
 
-    async def _terminate_keepalive_instance(self, instance: dict[str, Any]) -> None:
+    def _max_startup_failures(self) -> int:
+        """The most startup failures in a row before the job is aborted; 0 for no limit.
+
+        Returns:
+            int: keepalive_max_startup_failures if it is configured; otherwise
+            _DEFAULT_MAX_STARTUP_FAILURES_PER_INSTANCE for each instance in the largest
+            pool seen, and at least _MIN_DEFAULT_MAX_STARTUP_FAILURES, so that a pool whose
+            instances all fail together once is not enough.
+        """
+        if self._keepalive_max_startup_failures is not None:
+            return self._keepalive_max_startup_failures
+        return max(
+            self._MIN_DEFAULT_MAX_STARTUP_FAILURES,
+            self._DEFAULT_MAX_STARTUP_FAILURES_PER_INSTANCE * self._largest_pool_seen,
+        )
+
+    async def _abort_if_too_many_startup_failures(self) -> bool:
+        """Abort the job if too many instances in a row have failed to start.
+
+        Returns:
+            bool: True if the job was aborted.
+        """
+        failures = self._startup_failures_wedged + self._startup_failures_silent
+        limit = self._max_startup_failures()
+        if limit == 0 or failures < limit:
+            return False
+        async with self._instance_creation_lock:
+            await self._abort_job_locked(
+                f"{failures} instance(s) in a row failed to start with no instance starting "
+                f"successfully in between: {self._startup_failures_wedged} never left the "
+                f"provider's starting state and {self._startup_failures_silent} booted but "
+                "sent no keep-alive event within "
+                f"{self._keepalive_startup_timeout:.0f} seconds (limit {limit}); the startup "
+                "script may be failing on new instances, or the provider may be unable to "
+                "start them"
+            )
+        return True
+
+    async def _abort_job_locked(self, reason: str) -> None:
+        """Terminate every instance and abort the job, holding the creation lock.
+
+        The caller must hold the instance creation lock, so that no instance is restarted
+        or created between the decision and the terminations, and _provision_instances
+        creates none once it has the lock.
+
+        Parameters:
+            reason: Why the job is being aborted; it becomes keepalive_abort_reason.
+        """
+        self._keepalive_abort_reason = reason
+        self._logger.error(reason)
+        self._logger.error("Terminating all instances and aborting the job")
+        await self._terminate_all_instances_locked()
+        self._running = False
+
+    async def _terminate_keepalive_instances(self, instances: list[dict[str, Any]]) -> int:
+        """Terminate instances that failed their keep-alive checks, all at once.
+
+        Deleting an instance can take the provider the better part of a minute, and the
+        keep-alive monitor does nothing else until these are done.
+
+        Parameters:
+            instances: Instance dictionaries from list_job_instances
+
+        Returns:
+            int: How many of the instances were terminated.
+        """
+        terminated = await asyncio.gather(
+            *(self._terminate_keepalive_instance(instance) for instance in instances)
+        )
+        return sum(terminated)
+
+    async def _terminate_keepalive_instance(self, instance: dict[str, Any]) -> bool:
         """Terminate an instance that failed its keep-alive checks.
 
         Parameters:
             instance: Instance dictionary from list_job_instances
+
+        Returns:
+            bool: True if the instance was terminated, False if terminating it failed.
         """
         instance_id = instance["id"]
         if self._instance_manager is None:
@@ -947,11 +1053,12 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             self._logger.error(
                 f"Failed to terminate unresponsive instance '{instance_id}': {e}", exc_info=True
             )
-            return
+            return False
         self._terminated_instances.add(instance_id)
         self._deleted_instances.add(instance_id)
         self._keepalive_first_seen.pop(instance_id, None)
         self._keepalive_last_heard.pop(instance_id, None)
+        return True
 
     def _get_default_boot_disk_type(self) -> str:
         """
@@ -1616,6 +1723,12 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         startup_script = self._generate_worker_startup_script()
 
         async with self._instance_creation_lock:
+            if self._keepalive_abort_reason is not None:
+                # The keep-alive monitor aborted the job while this was waiting for the
+                # lock; anything started now would outlive the job and keep being billed
+                self._logger.info("Not provisioning instances: the job has been aborted")
+                return []
+
             # Create a semaphore to limit concurrent instance creations
             semaphore = asyncio.Semaphore(self._start_instance_max_threads)
 

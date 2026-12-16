@@ -62,6 +62,7 @@ def mock_config():
     run_config.instance_termination_delay = 300
     run_config.scaling_check_interval = 60
     run_config.worker_use_new_process = True
+    run_config.keepalive_max_startup_failures = None
 
     # Setup config return values
     config.provider = "gcp"
@@ -750,31 +751,34 @@ def _restarted(orchestrator: Any, instance_id: str) -> None:
 async def test_check_keepalives_spares_a_candidate_that_changed_meanwhile(
     orchestrator: Any, meanwhile: Callable[[Any, str], None], state: str
 ) -> None:
-    """A candidate that boots or restarts while another is terminated is not terminated.
+    """A candidate that boots or restarts while a crashed instance is terminated is spared.
 
     A starting candidate is wedged; a running one, once other instances have sent
-    keep-alives, is an individual startup failure. Both are terminated one at a time.
+    keep-alives, is an individual startup failure. The crashed instance's termination is
+    awaited before either kind of candidate is checked.
     """
     import time
 
     orchestrator._keepalive_startup_timeout = 600.0
     orchestrator._keepalive_timeout = 300.0
     orchestrator._running = True
-    orchestrator._keepalive_ever_heard = state == "running"
     orchestrator._instance_manager.list_running_instances = AsyncMock(
         return_value=[
-            _make_instance("instance-2", state=state),
+            _make_instance("instance-1", state="running"),
             _make_instance("instance-3", state=state),
         ]
     )
     orchestrator._terminate_all_instances_locked = AsyncMock()
+    # instance-1 sent keep-alives, then went silent for longer than keepalive_timeout
+    orchestrator.record_keepalive("instance-1")
+    orchestrator._keepalive_last_heard["instance-1"] = time.time() - 400
     orchestrator._keepalive_first_seen = {
-        "instance-2": time.time() - 700,
+        "instance-1": time.time() - 900,
         "instance-3": time.time() - 700,
     }
 
     async def terminate(instance_id: str, zone: str | None = None) -> None:
-        # instance-3 changes while instance-2 is being terminated
+        # instance-3 changes while instance-1 is being terminated
         meanwhile(orchestrator, "instance-3")
 
     orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
@@ -782,7 +786,7 @@ async def test_check_keepalives_spares_a_candidate_that_changed_meanwhile(
     await orchestrator._check_keepalives()
 
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
-        "instance-2", "us-central1-a"
+        "instance-1", "us-central1-a"
     )
     orchestrator._terminate_all_instances_locked.assert_not_awaited()
 
@@ -865,6 +869,238 @@ async def test_check_keepalives_waits_for_an_instance_being_created(
     orchestrator._terminate_all_instances_locked.assert_not_awaited()
     assert orchestrator.keepalive_abort_reason is None
     assert orchestrator._running is True
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_terminates_wedged_instances_at_once(orchestrator: Any) -> None:
+    """Wedged instances are terminated concurrently, not one deletion after another."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance(f"instance-{n}", state="starting") for n in range(3)]
+    )
+    orchestrator._keepalive_first_seen = {f"instance-{n}": time.time() - 700 for n in range(3)}
+    in_progress = 0
+    most_in_progress = 0
+
+    async def terminate(instance_id: str, zone: str | None = None) -> None:
+        nonlocal in_progress, most_in_progress
+        in_progress += 1
+        most_in_progress = max(most_in_progress, in_progress)
+        await asyncio.sleep(0.01)
+        in_progress -= 1
+
+    orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
+
+    await orchestrator._check_keepalives()
+
+    assert orchestrator._instance_manager.terminate_instance.await_count == 3
+    assert most_in_progress == 3
+    assert orchestrator._startup_failures_wedged == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", ["starting", "running"], ids=["wedged", "startup-failure"])
+async def test_check_keepalives_aborts_after_too_many_startup_failures(
+    orchestrator: Any, state: str
+) -> None:
+    """The job is aborted once too many instances in a row have failed to start.
+
+    Without the limit, every replacement would be terminated and replaced in turn, for as
+    long as the job ran.
+    """
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._keepalive_max_startup_failures = 3
+    orchestrator._running = True
+    # Another instance started earlier, so a silent booted instance is an individual
+    # startup failure rather than a sign that the script never worked
+    orchestrator._keepalive_ever_heard = True
+    orchestrator._startup_failures_wedged = 1
+    orchestrator._startup_failures_silent = 1
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state=state)]
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
+        "instance-1", "us-central1-a"
+    )
+    orchestrator._terminate_all_instances_locked.assert_awaited_once()
+    wedged, silent = (2, 1) if state == "starting" else (1, 2)
+    assert orchestrator.keepalive_abort_reason == (
+        "3 instance(s) in a row failed to start with no instance starting successfully in "
+        f"between: {wedged} never left the provider's starting state and {silent} booted but "
+        "sent no keep-alive event within 600 seconds (limit 3); the startup script may be "
+        "failing on new instances, or the provider may be unable to start them"
+    )
+    assert orchestrator._running is False
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_replaces_startup_failures_below_the_limit(
+    orchestrator: Any,
+) -> None:
+    """Startup failures below the limit are replaced without aborting the job."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._keepalive_max_startup_failures = 3
+    orchestrator._running = True
+    orchestrator._startup_failures_wedged = 1
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="starting")]
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once()
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+    assert orchestrator._startup_failures_wedged == 2
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_does_not_count_a_failed_termination(
+    orchestrator: Any,
+) -> None:
+    """An instance that could not be terminated is not counted as a startup failure."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="starting")]
+    )
+    orchestrator._instance_manager.terminate_instance = AsyncMock(
+        side_effect=RuntimeError("provider error")
+    )
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+
+    await orchestrator._check_keepalives()
+
+    assert orchestrator._startup_failures_wedged == 0
+
+
+def test_first_keepalive_resets_the_startup_failure_count(orchestrator: Any) -> None:
+    """An instance's first keep-alive clears the count; later ones from it don't matter."""
+    orchestrator.record_keepalive("instance-1")
+    orchestrator._startup_failures_wedged = 2
+    orchestrator._startup_failures_silent = 3
+
+    orchestrator.record_keepalive("instance-1")
+    assert orchestrator._startup_failures_wedged == 2
+    assert orchestrator._startup_failures_silent == 3
+
+    orchestrator.record_keepalive("instance-2")
+    assert orchestrator._startup_failures_wedged == 0
+    assert orchestrator._startup_failures_silent == 0
+
+
+@pytest.mark.parametrize(
+    ("configured", "largest_pool", "expected"),
+    [(None, 2, 10), (None, 5, 15), (4, 50, 4), (0, 50, 0)],
+    ids=["default-minimum", "default-per-instance", "configured", "no-limit"],
+)
+def test_max_startup_failures(
+    orchestrator: Any, configured: int | None, largest_pool: int, expected: int
+) -> None:
+    """The limit is the configured one, or 3 per instance of the largest pool and >= 10."""
+    orchestrator._keepalive_max_startup_failures = configured
+    orchestrator._largest_pool_seen = largest_pool
+    assert orchestrator._max_startup_failures() == expected
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_no_limit_on_startup_failures(orchestrator: Any) -> None:
+    """With keepalive_max_startup_failures set to 0, startup failures never abort the job."""
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._keepalive_max_startup_failures = 0
+    orchestrator._running = True
+    orchestrator._startup_failures_wedged = 1000
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        return_value=[_make_instance("instance-1", state="starting")]
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {"instance-1": time.time() - 700}
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+
+
+@pytest.mark.asyncio
+async def test_check_keepalives_counts_a_restarted_wedged_instance_toward_the_pool(
+    orchestrator: Any,
+) -> None:
+    """A wedged instance restarted after its termination failed keeps the job alive.
+
+    Its startup clock was cleared by the restart, so it may yet boot; an overdue booted
+    instance beside it is not every instance in the pool.
+    """
+    import time
+
+    orchestrator._keepalive_startup_timeout = 600.0
+    orchestrator._keepalive_timeout = 300.0
+    orchestrator._running = True
+    pool = [
+        _make_instance("instance-1", state="running"),
+        _make_instance("instance-2", state="starting"),
+    ]
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        side_effect=lambda *args, **kwargs: list(pool)
+    )
+    orchestrator._terminate_all_instances_locked = AsyncMock()
+    orchestrator._keepalive_first_seen = {
+        "instance-1": time.time() - 700,
+        "instance-2": time.time() - 700,
+    }
+
+    async def terminate(instance_id: str, zone: str | None = None) -> None:
+        # Deleting instance-2 fails, and meanwhile it is stopped and restarted, which
+        # clears its startup clock
+        orchestrator._keepalive_first_seen.pop("instance-2", None)
+        raise RuntimeError("provider error")
+
+    orchestrator._instance_manager.terminate_instance = AsyncMock(side_effect=terminate)
+
+    await orchestrator._check_keepalives()
+
+    orchestrator._terminate_all_instances_locked.assert_not_awaited()
+    assert orchestrator.keepalive_abort_reason is None
+    assert orchestrator._running is True
+
+
+@pytest.mark.asyncio
+async def test_provision_instances_creates_nothing_after_an_abort(orchestrator: Any) -> None:
+    """Provisioning that was waiting for the creation lock during an abort creates nothing.
+
+    Anything it started would outlive the job and keep being billed.
+    """
+    orchestrator._keepalive_abort_reason = "No keep-alive event was received"
+    orchestrator._restart_stopped_instances = AsyncMock(return_value=([], set()))
+    orchestrator._create_instances = AsyncMock(return_value=["instance-1"])
+
+    assert await orchestrator._provision_instances(2) == []
+
+    orchestrator._restart_stopped_instances.assert_not_awaited()
+    orchestrator._create_instances.assert_not_awaited()
 
 
 def _instance_table(orchestrator, instances) -> list[str]:
