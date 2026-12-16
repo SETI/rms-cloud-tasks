@@ -347,40 +347,55 @@ Periodic status summaries will be displayed showing:
       Median: 1.23 seconds
       90th %: 1.98 seconds
       95th %: 2.26 seconds
+    Peak memory statistics:
+      Range:  0.029 to 0.034 GB (largest: task addition-task-000042)
+      Mean:   0.031 +/- 0.001 GB
+      Median: 0.031 GB
+      90th %: 0.032 GB
+      95th %: 0.033 GB
 
 Once all tasks complete, the ``run`` command automatically terminates all instances, deletes
 the queues, and prints a comprehensive final report:
 
 .. code-block:: none
 
-  === All tasks complete ===
-
-  Job complete! Cleaning up...
+  All tasks complete
+  Job complete! Cleaning up...this may take a few minutes; don't interrupt the process
   Deleting queues...
 
   ============================================================
-  === JOB COMPLETE ===
-  ============================================================
+
+  ********************
+  *** JOB COMPLETE ***
+  ********************
 
   Total tasks: 10000
     Completed: 9985
-    Failed: 10
+    Exception: 10
     Timed_out: 5
-
-  Elapsed time: 8m 27s
-  Tasks/hour: 70987.6
-
-  Task elapsed time statistics:
-    Range:  1.08 to 19.36 seconds
-    Mean:   1.34 +/- 0.85 seconds
-    Median: 1.19 seconds
-    90th %: 1.69 seconds
-    95th %: 1.99 seconds
-
-  Exceptions summary:
-       10: ValueError: invalid input
-
-  Spot terminations: 0 hosts
+  Final:
+    Total tasks: 10000
+    Heard from: 10000
+      completed: 9985
+      exception: 10
+      timed_out: 5
+    Still in original queue: 0
+    Exceptions:
+          10: ValueError: invalid input
+    Elapsed time statistics:
+      Range:  1.08 to 19.36 seconds
+      Mean:   1.34 +/- 0.85 seconds
+      Median: 1.19 seconds
+      90th %: 1.69 seconds
+      95th %: 1.99 seconds
+    Peak memory statistics:
+      Range:  0.028 to 0.036 GB (largest: task addition-task-007315)
+      Mean:   0.031 +/- 0.001 GB
+      Median: 0.031 GB
+      90th %: 0.032 GB
+      95th %: 0.033 GB
+    Elapsed time: 8m 27s
+    Tasks/hour: 70899.4
 
   ============================================================
 

@@ -1664,7 +1664,7 @@ def log_task_stats(
     task_slots: int | None = None,
 ) -> None:
     """
-    Log task statistics (counts, exceptions, elapsed time stats).
+    Log task statistics (counts, exceptions, elapsed time and peak memory stats).
     Used by both print_status_summary and print_final_report.
 
     Parameters:
@@ -1712,6 +1712,18 @@ def log_task_stats(
             logger.info(f"    Median: {stats['percentiles']['median']:.2f} seconds")
             logger.info(f"    90th %: {stats['percentiles']['p90']:.2f} seconds")
             logger.info(f"    95th %: {stats['percentiles']['p95']:.2f} seconds")
+
+    memory = stats.get("memory_stats")
+    if memory:
+        logger.info("  Peak memory statistics:")
+        logger.info(
+            f"    Range:  {memory['min']:.3f} to {memory['max']:.3f} GB "
+            f"(largest: task {memory['max_task_id']})"
+        )
+        logger.info(f"    Mean:   {memory['mean']:.3f} +/- {memory['std']:.3f} GB")
+        logger.info(f"    Median: {memory['median']:.3f} GB")
+        logger.info(f"    90th %: {memory['p90']:.3f} GB")
+        logger.info(f"    95th %: {memory['p95']:.3f} GB")
 
     if include_remaining_ids and len(remaining_task_ids) > 0 and len(remaining_task_ids) < 50:
         logger.info(f"  Remaining tasks: {', '.join(remaining_task_ids)}")

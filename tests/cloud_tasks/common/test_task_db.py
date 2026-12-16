@@ -230,6 +230,79 @@ def test_get_task_statistics_with_elapsed_times(tmp_path: Path) -> None:
     db.close()
 
 
+def test_get_task_statistics_peak_memory(tmp_path: Path) -> None:
+    """get_task_statistics summarizes peak memory over every task that reported one.
+
+    A task that failed counts too; one that reported no peak memory does not.
+    """
+    db = TaskDatabase(str(tmp_path / "test.db"))
+    for task_id, event_type, peak in [
+        ("t1", "task_completed", 0.5),
+        ("t2", "task_completed", 1.5),
+        ("t3", "task_exited", 4.0),
+        ("t4", "task_completed", None),
+    ]:
+        db.insert_task(task_id, {})
+        db.update_task_from_event(
+            {"event_type": event_type, "task_id": task_id, "peak_memory_gb": peak}
+        )
+    db.insert_task("t5", {})
+
+    memory = db.get_task_statistics()["memory_stats"]
+    db.close()
+
+    assert memory == {
+        "count": 3,
+        "min": 0.5,
+        "max": 4.0,
+        "max_task_id": "t3",
+        "mean": 2.0,
+        "std": pytest.approx(1.47196, abs=1e-5),
+        "median": 1.5,
+        "p90": pytest.approx(3.5),
+        "p95": pytest.approx(3.75),
+    }
+
+
+@pytest.mark.parametrize(
+    ("retry_peak", "expected"),
+    [(1.0, 4.0), (None, 4.0), (6.0, 6.0)],
+    ids=["less", "unreported", "more"],
+)
+def test_peak_memory_is_the_largest_over_retries(
+    tmp_path: Path, retry_peak: float | None, expected: float
+) -> None:
+    """A retried task keeps the largest peak memory of any of its attempts.
+
+    The attempt that needed the most is what the task's memory has to be sized for, and
+    a retry that used less, or reported nothing, must not hide it.
+    """
+    db = TaskDatabase(str(tmp_path / "test.db"))
+    db.insert_task("t1", {})
+    db.update_task_from_event(
+        {"event_type": "task_exited", "task_id": "t1", "retry": True, "peak_memory_gb": 4.0}
+    )
+    db.update_task_from_event(
+        {"event_type": "task_completed", "task_id": "t1", "peak_memory_gb": retry_peak}
+    )
+
+    memory = db.get_task_statistics()["memory_stats"]
+    db.close()
+
+    assert memory["max"] == expected
+    assert memory["count"] == 1
+
+
+def test_get_task_statistics_no_peak_memory(tmp_path: Path) -> None:
+    """get_task_statistics has empty memory statistics until a task reports its peak."""
+    db = TaskDatabase(str(tmp_path / "test.db"))
+    db.insert_task("t1", {})
+    db.update_task_from_event({"event_type": "task_completed", "task_id": "t1", "result": {}})
+
+    assert db.get_task_statistics()["memory_stats"] == {}
+    db.close()
+
+
 def test_get_remaining_task_ids(tmp_path: Path) -> None:
     """get_remaining_task_ids returns only non-terminal task IDs."""
     db = TaskDatabase(str(tmp_path / "test.db"))

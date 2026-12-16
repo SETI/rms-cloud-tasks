@@ -253,8 +253,11 @@ cannot report anything itself. It is ``null`` on platforms that do not report it
 and when the task's process had not finished exiting by the time the event was sent, which
 can happen to a process that was terminated for running too long. The ``run`` command also
 stores it
-in the ``peak_memory_gb`` column of the job database's ``tasks`` table, which helps when
-choosing ``min_memory_per_task``.
+in the ``peak_memory_gb`` column of the job database's ``tasks`` table, keeping the largest
+over all of a task's attempts when it is retried, and its periodic and
+final summaries report the range (with the task that used the most), mean, median, and
+90th and 95th percentiles of the tasks' peak memory, which helps when choosing
+``min_memory_per_task``.
 
 The ``event_type`` field can have the following values:
 
