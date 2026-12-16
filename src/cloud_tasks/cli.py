@@ -1479,11 +1479,13 @@ async def run_cmd(args: argparse.Namespace, config: Config) -> None:
             # Restore original signal handler
             signal.signal(signal.SIGINT, old_handler)
 
-        # If the orchestrator aborted the job (no worker ever sent a keep-alive event),
-        # the instances have already been terminated; report the failure and exit
+        # If the orchestrator aborted the job (its instances kept failing to start), it
+        # has normally terminated the instances already. Its cleanup can have failed and
+        # be waiting to be retried, though, when the job finished or was interrupted, so
+        # terminate whatever is left; once the abort has cleaned up there is nothing.
         if orchestrator.keepalive_abort_reason is not None:
             logger.error(f"Job aborted: {orchestrator.keepalive_abort_reason}")
-            await orchestrator.stop(terminate_instances=False)
+            await orchestrator.stop(terminate_instances=True)
             sys.exit(1)
 
         # If job completed normally, clean up
