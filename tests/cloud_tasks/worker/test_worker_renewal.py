@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -698,8 +699,18 @@ async def test_direct_visibility_renewal_worker_returns_when_no_max_visibility(
 async def test_direct_visibility_renewal_worker_renews_when_due(mock_worker_function) -> None:
     """Real _visibility_renewal_worker calls extend_message_visibility when process is due."""
     t0 = 10000.0
-    # Extra leading value for any time.time() used by logging; then t0 and t0+15 for the loop
-    times = [0.0, t0, t0 + 15]
+    # The loop's clock starts at t0, its first look is at t0 + 15, and the renewal is
+    # decided at t0 + 20. Only the worker module's clock is replaced, so that nothing
+    # else, such as logging, uses these up.
+    times = [t0, t0 + 15, t0 + 20]
+
+    def clock() -> float:
+        """Return the next of the times, and the last one once they are used up.
+
+        Returns:
+            float: The time.
+        """
+        return times.pop(0) if len(times) > 1 else times[0]
 
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
         with patch("cloud_tasks.worker.worker.create_queue") as mock_create_queue:
@@ -728,17 +739,15 @@ async def test_direct_visibility_renewal_worker_renews_when_due(mock_worker_func
             async def stop_after_first_sleep(sec: float) -> None:
                 worker._running = False
 
-            with patch("time.time", side_effect=lambda: times.pop(0) if times else t0 + 20):
+            with patch("cloud_tasks.worker.worker.time", SimpleNamespace(time=clock)):
                 with patch("asyncio.sleep", side_effect=stop_after_first_sleep):
                     await worker._visibility_renewal_worker()
 
             mock_queue.extend_message_visibility.assert_called_once()
             call_args = mock_queue.extend_message_visibility.call_args[0]
             assert call_args[0] == "ack1"
-            # time_left + 10, with time_left measured when the renewal is made: t0, t0 + 15,
-            # or t0 + 20, depending on how many of the times others (such as logging) use
-            expected = tuple(int(3600 - (now - (t0 + 10))) + 10 for now in (t0, t0 + 15, t0 + 20))
-            assert call_args[1] in expected, f"expected one of {expected}, got {call_args[1]}"
+            # time_left + 10, with time_left measured when the renewal is decided
+            assert call_args[1] == int(3600 - (t0 + 20 - (t0 + 10))) + 10
 
 
 @pytest.mark.asyncio
@@ -973,10 +982,20 @@ async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
     ticks = [now]
 
     def clock() -> float:
+        """Return a time 101 seconds after the one returned before.
+
+        Returns:
+            float: The time.
+        """
         ticks[0] += 101
         return ticks[0]
 
     async def stop(delay: float) -> None:
+        """Stop the renewal loop at its first pause.
+
+        Parameters:
+            delay: The pause asked for.
+        """
         worker._running = False
 
     with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
@@ -1015,6 +1034,12 @@ async def test_visibility_renewal_skips_a_task_handled_meanwhile(
         }
 
     async def extend(ack_id: str, seconds: int) -> None:
+        """Extend a message; meanwhile the second task's result is handled.
+
+        Parameters:
+            ack_id: The message's handle.
+            seconds: The extension asked for.
+        """
         # While the first is renewed, the second task's result is handled
         worker._processes.pop(2, None)
 
@@ -1022,10 +1047,20 @@ async def test_visibility_renewal_skips_a_task_handled_meanwhile(
     ticks = [now]
 
     def clock() -> float:
+        """Return a time 101 seconds after the one returned before.
+
+        Returns:
+            float: The time.
+        """
         ticks[0] += 101
         return ticks[0]
 
     async def stop(delay: float) -> None:
+        """Stop the renewal loop at its first pause.
+
+        Parameters:
+            delay: The pause asked for.
+        """
         worker._running = False
 
     with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
@@ -1055,6 +1090,11 @@ async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
     ticks = [now]
 
     def clock() -> float:
+        """Return a time 101 seconds after the one returned before.
+
+        Returns:
+            float: The time.
+        """
         ticks[0] += 101
         return ticks[0]
 
@@ -1071,6 +1111,14 @@ async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
     acquisitions = [0]
 
     async def acquire() -> bool:
+        """Acquire the semaphore; before the renewal's acquisition, the task reports.
+
+        The first acquisition is the renewal worker's selection; the second is the
+        renewal itself, and the task reports its result while it waits for it.
+
+        Returns:
+            bool: What the real acquire returns.
+        """
         acquisitions[0] += 1
         if acquisitions[0] == 2:
             # While the renewal waits, the task finishes and its result is kept
@@ -1078,6 +1126,11 @@ async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
         return await real_acquire()
 
     async def stop(delay: float) -> None:
+        """Stop the renewal loop at its first pause.
+
+        Parameters:
+            delay: The pause asked for.
+        """
         worker._running = False
 
     with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
