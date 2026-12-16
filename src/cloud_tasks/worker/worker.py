@@ -675,25 +675,19 @@ class Worker:
         # Get exactly-once queue flag from args or environment variable
         self._data.exactly_once_queue = parsed_args.exactly_once_queue
         if self._data.exactly_once_queue is None:
-            self._data.exactly_once_queue = os.getenv("RMS_CLOUD_TASKS_EXACTLY_ONCE_QUEUE")
-            if self._data.exactly_once_queue is None:
+            env_val = os.getenv("RMS_CLOUD_TASKS_EXACTLY_ONCE_QUEUE")
+            if env_val is None:
                 self._data.exactly_once_queue = False
             else:
-                self._data.exactly_once_queue = self._data.exactly_once_queue.lower() in (
-                    "true",
-                    "1",
-                )
+                self._data.exactly_once_queue = env_val.lower() in ("true", "1")
         logger.info(f"  Exactly-once queue: {self._data.exactly_once_queue}")
 
         # Get event log to file from args or environment variable
         self._data.event_log_to_file = parsed_args.event_log_to_file
         if self._data.event_log_to_file is None:
-            self._data.event_log_to_file = os.getenv("RMS_CLOUD_TASKS_EVENT_LOG_TO_FILE")
-            if self._data.event_log_to_file is not None:
-                self._data.event_log_to_file = self._data.event_log_to_file.lower() in (
-                    "true",
-                    "1",
-                )
+            env_val = os.getenv("RMS_CLOUD_TASKS_EVENT_LOG_TO_FILE")
+            if env_val is not None:
+                self._data.event_log_to_file = env_val.lower() in ("true", "1")
             else:
                 self._data.event_log_to_file = self._task_source is not None
         logger.info(f"  Event log to file: {self._data.event_log_to_file}")
@@ -708,12 +702,9 @@ class Worker:
 
         self._data.event_log_to_queue = parsed_args.event_log_to_queue
         if self._data.event_log_to_queue is None:
-            self._data.event_log_to_queue = os.getenv("RMS_CLOUD_TASKS_EVENT_LOG_TO_QUEUE")
-            if self._data.event_log_to_queue is not None:
-                self._data.event_log_to_queue = self._data.event_log_to_queue.lower() in (
-                    "true",
-                    "1",
-                )
+            env_val = os.getenv("RMS_CLOUD_TASKS_EVENT_LOG_TO_QUEUE")
+            if env_val is not None:
+                self._data.event_log_to_queue = env_val.lower() in ("true", "1")
             else:
                 self._data.event_log_to_queue = self._task_source is None
         logger.info(f"  Event log to queue: {self._data.event_log_to_queue}")
@@ -779,9 +770,9 @@ class Worker:
         # Get spot instance flag from args or environment variable
         self._data.is_spot = parsed_args.is_spot
         if self._data.is_spot is None:
-            self._data.is_spot = os.getenv("RMS_CLOUD_TASKS_INSTANCE_IS_SPOT")
-            if self._data.is_spot is not None:
-                self._data.is_spot = self._data.is_spot.lower() in ("true", "1")
+            env_val = os.getenv("RMS_CLOUD_TASKS_INSTANCE_IS_SPOT")
+            if env_val is not None:
+                self._data.is_spot = env_val.lower() in ("true", "1")
         logger.info(f"  Spot instance: {self._data.is_spot}")
 
         # Get price per hour from args or environment variable
@@ -811,13 +802,13 @@ class Worker:
             logger.info(f"  Num simultaneous tasks (default): {self._data.num_simultaneous_tasks}")
 
         # Get maximum runtime from args or environment variable
-        self._data.max_runtime = parsed_args.max_runtime
-        if self._data.max_runtime is None:
-            self._data.max_runtime = os.getenv("RMS_CLOUD_TASKS_MAX_RUNTIME")
-        if self._data.max_runtime is None:
+        raw_runtime = parsed_args.max_runtime
+        if raw_runtime is None:
+            raw_runtime = os.getenv("RMS_CLOUD_TASKS_MAX_RUNTIME")
+        if raw_runtime is None:
             self._data.max_runtime = 3600  # Default to 1 hour
         else:
-            self._data.max_runtime = int(self._data.max_runtime)
+            self._data.max_runtime = int(raw_runtime)
         logger.info(f"  Maximum runtime: {self._data.max_runtime} seconds")
 
         # Get maximum memory allowed per task from args or environment variable
