@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from google.api_core.exceptions import NotFound  # type: ignore[import-not-found, import-untyped]
 
+from cloud_tasks.common.base import IncompleteInstanceListError
 from cloud_tasks.instance_manager.gcp import GCPComputeInstanceManager
 
 from .conftest import deepcopy_gcp_instance_manager
@@ -792,7 +793,7 @@ async def test_list_running_instances_zone_listing_error(
 async def test_list_running_instances_instance_listing_error(
     gcp_instance_manager_n1_n2: GCPComputeInstanceManager, mock_credentials: MagicMock
 ) -> None:
-    """Test handling when listing instances in a zone fails."""
+    """A zone of the region that can't be listed fails the whole listing."""
     # Arrange
     gcp_instance_manager_n1_n2 = deepcopy_gcp_instance_manager(gcp_instance_manager_n1_n2)
     mock_credentials = copy.deepcopy(mock_credentials)
@@ -825,14 +826,14 @@ async def test_list_running_instances_instance_listing_error(
     )
     gcp_instance_manager_n1_n2._get_compute_client = MagicMock(return_value=mock_compute_client)
 
-    # Act
-    instances = await gcp_instance_manager_n1_n2.list_running_instances()
-
-    # Assert
-    # Should still get instances from the successful zone
-    assert len(instances) == 1
-    assert instances[0]["id"] == "instance-1"
-    assert instances[0]["zone"] == "us-central1-a"
+    # A zone that can't be listed fails the listing, as it does when zones are
+    # configured; a partial listing would look like a pool missing its instances. The
+    # error still carries what the other zones held.
+    with pytest.raises(IncompleteInstanceListError, match="Failed to list instances") as info:
+        await gcp_instance_manager_n1_n2.list_running_instances()
+    assert [i["id"] for i in info.value.instances] == ["instance-1"]
+    assert list(info.value.failures) == ["us-central1-b"]
+    assert mock_compute_client.list.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -1363,3 +1364,104 @@ async def test_wait_for_operation_leaves_the_event_loop_free(
 
     assert other_work_ran_first, "the event loop was blocked until the operation finished"
     assert result == "operation result"
+
+
+def _listed_instance(name: str, tags: list[str], disk_name: str | None) -> MagicMock:
+    """Build a Compute Engine instance as the list call returns it.
+
+    Parameters:
+        name: Instance name.
+        tags: Network tags on the instance.
+        disk_name: Name of the boot disk its source URL points to, or None for no disks.
+
+    Returns:
+        A mock instance in us-central1-a.
+    """
+    instance = MagicMock()
+    instance.name = name
+    instance.machine_type = "zones/us-central1-a/machineTypes/n2-highmem-2"
+    instance.status = "RUNNING"
+    instance.creation_timestamp = "2026-12-01T10:00:00.000-08:00"
+    instance.zone = "zones/us-central1-a"
+    instance.tags = MagicMock()
+    instance.tags.items = tags
+    instance.network_interfaces = []
+    if disk_name is None:
+        instance.disks = []
+    else:
+        boot_disk = MagicMock()
+        boot_disk.boot = True
+        boot_disk.source = (
+            "https://www.googleapis.com/compute/v1/projects/p/zones/us-central1-a/"
+            f"disks/{disk_name}"
+        )
+        instance.disks = [boot_disk]
+    return instance
+
+
+@pytest.mark.asyncio
+async def test_list_running_instances_ignores_another_jobs_unreadable_boot_disk(
+    gcp_instance_manager_n1_n2: GCPComputeInstanceManager,
+) -> None:
+    """Another job's instance is filtered out before its boot disk is looked up.
+
+    An insert that fails partway can leave an instance whose boot disk cannot be
+    read. That instance belongs to some other job, and asking about its disk must
+    not cost this job the listing its scaling decisions depend on.
+    """
+    manager = deepcopy_gcp_instance_manager(gcp_instance_manager_n1_n2)
+    manager._zones = ["us-central1-a"]
+    ours = _listed_instance("rmscr-ours-1", ["rmscr-ours"], "ours-disk")
+    theirs = _listed_instance("rmscr-theirs-1", ["rmscr-theirs"], "theirs-disk")
+    compute_client = MagicMock()
+    compute_client.list = MagicMock(return_value=[theirs, ours])
+    manager._get_compute_client = MagicMock(return_value=compute_client)
+
+    def get_disk(request: Any) -> MagicMock:
+        if request.disk == "theirs-disk":
+            raise RuntimeError("the other job's disk cannot be read")
+        disk = MagicMock()
+        disk.type = "zones/us-central1-a/diskTypes/pd-balanced"
+        disk.size_gb = 20
+        disk.provisioned_iops = None
+        disk.provisioned_throughput = None
+        return disk
+
+    manager._disks_client = MagicMock()
+    manager._disks_client.get = MagicMock(side_effect=get_disk)
+
+    instances = await manager.list_running_instances(job_id="ours")
+
+    assert [i["id"] for i in instances] == ["rmscr-ours-1"]
+    assert instances[0]["boot_disk_type"] == "pd-balanced"
+    asked = [call[1]["request"].disk for call in manager._disks_client.get.call_args_list]
+    assert asked == ["ours-disk"]
+
+
+@pytest.mark.asyncio
+async def test_list_running_instances_with_job_id_and_non_job_excludes_other_jobs(
+    gcp_instance_manager_n1_n2: GCPComputeInstanceManager,
+) -> None:
+    """With a job ID, include_non_job adds untagged instances, not other jobs' instances.
+
+    An instance tagged for another job is not a non-job instance; listing it without
+    its job ID would present it as one.
+    """
+    manager = deepcopy_gcp_instance_manager(gcp_instance_manager_n1_n2)
+    manager._zones = ["us-central1-a"]
+    compute_client = MagicMock()
+    compute_client.list = MagicMock(
+        return_value=[
+            _listed_instance("rmscr-ours-1", ["rmscr-ours"], None),
+            _listed_instance("rmscr-theirs-1", ["rmscr-theirs"], None),
+            _listed_instance("untagged-1", ["http-server"], None),
+        ]
+    )
+    manager._get_compute_client = MagicMock(return_value=compute_client)
+
+    instances = await manager.list_running_instances(job_id="ours", include_non_job=True)
+
+    assert [(i["id"], i.get("job_id")) for i in instances] == [
+        ("rmscr-ours-1", "ours"),
+        ("untagged-1", None),
+    ]
