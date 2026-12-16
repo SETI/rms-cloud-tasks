@@ -234,11 +234,27 @@ the status and results of the tasks. An example entry is:
   "event_type": "task_completed",
   "task_id": "addition-task-009684",
   "elapsed_time": 0.13359451293945312,
+  "peak_memory_gb": 0.031,
   "retry": false,
   "result": "Success!"
   }
 
 The ``timestamp`` and ``hostname`` fields are always present.
+
+The ``task_completed``, ``task_exception``, ``task_timed_out``, and ``task_exited`` events
+also have a ``peak_memory_gb`` field: the largest amount of memory (resident set size, in
+GB of 1024\ :sup:`3` bytes) that the task's process, or any child process it waited for,
+used while the task ran. It includes the Python interpreter that runs the task. On Linux it
+can also include memory that the worker process was using when it started the task's
+process, so it is an upper bound on what the task itself used, and a worker that holds a
+lot of memory raises it for every task. The operating system records it whatever ends the
+process, so it is also present for a task that was killed for using too much memory, which
+cannot report anything itself. It is ``null`` on platforms that do not report it (Windows),
+and when the task's process had not finished exiting by the time the event was sent, which
+can happen to a process that was terminated for running too long. The ``run`` command also
+stores it
+in the ``peak_memory_gb`` column of the job database's ``tasks`` table, which helps when
+choosing ``min_memory_per_task``.
 
 The ``event_type`` field can have the following values:
 

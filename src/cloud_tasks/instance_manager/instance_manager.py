@@ -34,6 +34,18 @@ class ConstraintCheck(NamedTuple):
     prefer_larger: bool | None
 
 
+#: How many instance type names a message lists before summarizing the rest as a count
+_MAX_INSTANCE_TYPES_NAMED = 5
+
+
+class NoInstanceTypeError(ValueError):
+    """No instance type can be used for the job as it is configured.
+
+    This is a problem with the configuration, not a fault in the program, so it is
+    reported as a message, not a traceback.
+    """
+
+
 # Type aliases for get_instance_pricing return structure (instance_type -> region -> zone -> pricing_info)
 # PricingInfo may contain mixed metadata (prices, strings, etc.) so values are Any.
 PricingInfo = dict[str, Any]
@@ -306,6 +318,52 @@ class InstanceManager(ABC):
             return float("inf")
         return float(price_info["total_price"]) / num_tasks
 
+    def _priced_boot_disk_types(self, constraints: dict[str, Any]) -> list[str]:
+        """Return the boot disk types that pricing looks up for these constraints.
+
+        Providers that price a single boot disk type, or that fill in a default,
+        override this so that messages name the setting pricing actually used.
+
+        Parameters:
+            constraints: The constraints given to get_instance_pricing.
+
+        Returns:
+            list[str]: The boot disk types, or an empty list if none were asked for.
+        """
+        boot_disk_types = constraints.get("boot_disk_types")
+        if isinstance(boot_disk_types, str):
+            return [boot_disk_types]
+        return list(boot_disk_types or [])
+
+    def _describe_unpriced_instance_types(
+        self, instance_types: dict[str, dict[str, Any]], constraints: dict[str, Any]
+    ) -> str:
+        """Say that instance types met the requirements but none of them could be priced.
+
+        Parameters:
+            instance_types: The instance types that met the requirements
+            constraints: The constraints, for the pricing model and boot disk types asked for
+
+        Returns:
+            str: A message naming how many instance types there were, a few of them, and
+            what they were priced for.
+        """
+        names = sorted(instance_types)
+        shown = ", ".join(names[:_MAX_INSTANCE_TYPES_NAMED])
+        if len(names) > _MAX_INSTANCE_TYPES_NAMED:
+            shown += f", and {len(names) - _MAX_INSTANCE_TYPES_NAMED} more"
+        pricing_model = "spot" if constraints.get("use_spot") else "on-demand"
+        boot_disk_types = self._priced_boot_disk_types(constraints)
+        disks = f" with boot disk type(s) {', '.join(boot_disk_types)}" if boot_disk_types else ""
+        region = getattr(self, "_region", None) or self.config.region
+        return (
+            f"{len(names)} instance type(s) meet the requirements ({shown}), but no "
+            f"{pricing_model} price was found for any of them in region {region}"
+            f"{disks}, so none can be chosen. The provider may not offer them on these "
+            "terms there; try other instance types or boot disk types, or run with -vv to "
+            "see which prices were missing"
+        )
+
     def _check_instance_constraints(
         self, instance_info: dict[str, Any], constraints: dict[str, Any] | None = None
     ) -> list[ConstraintCheck]:
@@ -445,6 +503,29 @@ class InstanceManager(ABC):
         check_min("min_local_ssd_per_task", local_ssd_per_task)
         check_max("max_local_ssd_per_task", local_ssd_per_task)
 
+        # Boot disk types are a constraint only for providers that say which ones each
+        # instance type supports. An instance type that supports none of the configured
+        # types can't be started, and leaving it in only moves the failure to pricing,
+        # which then reports that no prices were found rather than why.
+        boot_disk_types = constraints.get("boot_disk_types")
+        supported_boot_disk_types = instance_info.get("supported_boot_disk_types")
+        if boot_disk_types:
+            if isinstance(boot_disk_types, str):
+                boot_disk_types = [boot_disk_types]
+            if supported_boot_disk_types is None:
+                # Support isn't known, so the instance type isn't ruled out; it is still
+                # recorded as meeting the constraint, so that a summary over many types
+                # doesn't report the constraint as met by none of them
+                check("boot_disk_types", ", ".join(boot_disk_types), "unknown", True, None)
+            else:
+                check(
+                    "boot_disk_types",
+                    ", ".join(boot_disk_types),
+                    ", ".join(supported_boot_disk_types) or "none",
+                    any(t in supported_boot_disk_types for t in boot_disk_types),
+                    None,
+                )
+
         # Only asking for spot instances requires an instance type that offers them. Asking
         # for on-demand instances says nothing about spot, and requiring spot support for a
         # run that will never use it throws away instance types that would do the job
@@ -570,6 +651,7 @@ class InstanceManager(ABC):
         # The instance types that come closest, grouped by the set of constraints they
         # fail: the smallest of those sets are the smallest groups of constraints that have
         # to give way together
+        instance_infos = list(instance_infos)
         failures: dict[frozenset[str], list[list[ConstraintCheck]]] = {}
         for instance_info in instance_infos:
             checks = self._check_instance_constraints(instance_info, constraints)
@@ -615,41 +697,60 @@ class InstanceManager(ABC):
             """
             return min(group, key=lambda failed: max(shortfall(check) for check in failed))
 
-        def admitted(group: list[list[ConstraintCheck]], targets: dict[str, Any]) -> int:
-            """Count the instance types that these relaxed limits would let in.
+        def admitted(targets: dict[str, Any]) -> int:
+            """Count the instance types that would match with these constraints relaxed.
+
+            Every constraint is tested again under the relaxed configuration, because
+            relaxing one can change others: with CPU wasting allowed, a smaller
+            min_memory_per_task can fit more tasks on an instance type and so break
+            max_tasks_per_instance. instance_types is relaxed to accept the quoted name as
+            one more pattern, which can let in other types whose names begin the same way,
+            boot_disk_types to accept the types quoted, and use_spot to on-demand.
 
             Parameters:
-                group: One entry per instance type, each the checks that type failed.
                 targets: The constraint name mapped to the value it would be relaxed to.
 
             Returns:
                 int: How many instance types would then match.
             """
-            total = 0
-            for failed in group:
-                if all(
-                    check.prefer_larger is None
-                    or (check.actual >= targets[check.name]) == bool(check.prefer_larger)
-                    or check.actual == targets[check.name]
-                    for check in failed
-                ):
-                    total += 1
-            return total
+            relaxed = dict(constraints or {})
+            for name, target in targets.items():
+                if name == "instance_types":
+                    patterns = relaxed[name]
+                    if isinstance(patterns, str):
+                        patterns = [patterns]
+                    relaxed[name] = [*patterns, str(target)]
+                elif name == "boot_disk_types":
+                    relaxed[name] = [t for t in str(target).split(", ") if t != "none"]
+                elif name == "use_spot":
+                    # The only way to accept a type without spot is not to use spot
+                    relaxed[name] = False
+                else:
+                    relaxed[name] = target
+            return sum(
+                all(
+                    check.satisfied
+                    for check in self._check_instance_constraints(instance_info, relaxed)
+                )
+                for instance_info in instance_infos
+            )
 
         fewest = min(len(key) for key in failures)
-        # Prefer the alternatives that let in the most instance types
-        candidates = sorted(
-            (key for key in failures if len(key) == fewest),
-            key=lambda key: (-len(failures[key]), sorted(key)),
-        )[:limit]
-
-        lines = []
-        for key in candidates:
+        alternatives = []
+        for key in failures:
+            if len(key) != fewest:
+                continue
             group = failures[key]
             # Quote one instance type's numbers rather than the best of each constraint
             # separately, which can describe a machine that doesn't exist
             reference = {check.name: check for check in closest(group)}
             targets = {name: check.actual for name, check in reference.items()}
+            alternatives.append((admitted(targets), key, reference))
+        # Prefer the alternatives that let in the most instance types
+        alternatives.sort(key=lambda alternative: (-alternative[0], sorted(alternative[1])))
+
+        lines = []
+        for count, key, reference in alternatives[:limit]:
             parts = []
             for name in sorted(key):
                 check = reference[name]
@@ -663,36 +764,83 @@ class InstanceManager(ABC):
                     parts.append(
                         f"{name} would have to go up from {check.limit:g} to {check.actual:g}"
                     )
-            count = admitted(group, targets)
             lines.append(f"{' and '.join(parts)}, and {count} instance type(s) would match")
         return lines
 
-    async def _report_no_instance_types(self, constraints: dict[str, Any] | None) -> None:
-        """Log why the constraints left no instance type to start.
+    def describe_rejected_instance_types(
+        self,
+        instance_infos: Iterable[dict[str, Any]],
+        constraints: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """Say, for each instance type the constraints rule out, which constraints it fails.
 
-        Every instance type the provider offers is tested again here, without the
-        constraints, so the report can say which constraints not one of them satisfies.
-        That is the only part of the configuration worth changing: a constraint that some
-        instance type meets is not what emptied the list.
+        Parameters:
+            instance_infos: The instance types to test
+            constraints: The constraints to test them against
+
+        Returns:
+            list[str]: One line per instance type that fails at least one constraint,
+            naming each failed constraint, what it asks for, and what the instance type
+            has. The types that fail the fewest constraints, the nearest to qualifying,
+            come first, then by name, so that the top of a long list is the useful part.
+        """
+        rejected = []
+        for instance_info in instance_infos:
+            failed = [
+                check
+                for check in self._check_instance_constraints(instance_info, constraints)
+                if not check.satisfied
+            ]
+            if failed:
+                rejected.append((len(failed), str(instance_info.get("name")), failed))
+
+        lines = []
+        for _, name, failed in sorted(rejected, key=lambda entry: entry[:2]):
+            reasons = []
+            for check in failed:
+                if check.prefer_larger is None:
+                    reasons.append(f"{check.name} needs {check.limit}, has {check.actual}")
+                else:
+                    comparison = ">=" if check.prefer_larger else "<="
+                    reasons.append(
+                        f"{check.name} needs {comparison} {check.limit:g}, has {check.actual:g}"
+                    )
+            lines.append(f"{name}: {'; '.join(reasons)}")
+        return lines
+
+    async def explain_no_instance_types(self, constraints: dict[str, Any] | None) -> list[str]:
+        """Explain why the constraints leave no instance type to start.
+
+        Every instance type the provider offers is listed again here, without the
+        constraints, so the explanation can say which constraints not one of them
+        satisfies, and, since constraints that are each met by some instance type can
+        still be impossible to meet together, the smallest groups of constraints that
+        would have to be relaxed to allow one. Last comes every instance type with the
+        constraints it fails, nearest to qualifying first.
 
         Parameters:
             constraints: The constraints that selected nothing
+
+        Returns:
+            list[str]: The explanation, wrapped and indented, one line per element.
+            Empty if the instance types could not be listed.
         """
         try:
             all_instance_types = await self.get_available_instance_types()
         except Exception as e:  # pragma: no cover - diagnosis must not mask the real error
             self._logger.debug(f"Could not list unconstrained instance types: {e}")
-            return
+            return []
+
+        lines: list[str] = []
 
         def report(text: str, indent: str = "") -> None:
-            """Log one paragraph, wrapped, with continuations indented under it.
+            """Add one paragraph, wrapped, with continuations indented under it.
 
             Parameters:
-                text: The paragraph to log.
+                text: The paragraph to add.
                 indent: Prefix for every line of it.
             """
-            for line in wrap_log_text(text, indent="  "):
-                self._logger.error(f"{indent}{line}")
+            lines.extend(f"{indent}{line}" for line in wrap_log_text(text, indent="  "))
 
         report(
             f"No instance type meets the requirements. Of the {len(all_instance_types)} "
@@ -726,6 +874,27 @@ class InstanceManager(ABC):
                 "reason; see the warnings above about skipped machine families",
                 indent="  ",
             )
+
+        # The summary above says what to change; this says why each instance type was
+        # ruled out, which is what to look at when the summary doesn't explain it
+        rejected = self.describe_rejected_instance_types(all_instance_types.values(), constraints)
+        if rejected:
+            report(
+                "each instance type and the constraints it fails, those nearest to "
+                "qualifying first:",
+                indent="  ",
+            )
+            lines.extend(f"    {line}" for line in rejected)
+        return lines
+
+    async def _report_no_instance_types(self, constraints: dict[str, Any] | None) -> None:
+        """Log why the constraints left no instance type to start.
+
+        Parameters:
+            constraints: The constraints that selected nothing
+        """
+        for line in await self.explain_no_instance_types(constraints):
+            self._logger.error(line)
 
     def _get_boot_disk_size(
         self, instance_info: dict[str, Any], boot_disk_constraints: dict[str, Any]

@@ -12,6 +12,7 @@ from typing import Any, TypedDict, cast
 
 from prettytable import PrettyTable, TableStyle
 
+from ..common.base import IncompleteInstanceListError
 from ..common.config import Config
 from ..common.logging_config import LOG_TEXT_WIDTH, wrap_log_text
 from ..queue_manager import QueueManager, create_queue
@@ -200,6 +201,10 @@ class InstanceOrchestrator:
 
         # Initialize running state
         self._running = False
+
+        # True while stop() is deleting the job's instances, when a listing that misses
+        # some zones is still worth acting on (see list_job_instances)
+        self._tearing_down = False
 
         # Initialize last scaling time
         self._last_scaling_time = None
@@ -1488,7 +1493,11 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                 pass
 
         if terminate_instances:
-            await self.terminate_all_instances()
+            self._tearing_down = True
+            try:
+                await self.terminate_all_instances()
+            finally:
+                self._tearing_down = False
 
         # Shutdown thread pool
         self._thread_pool.shutdown(wait=True)
@@ -1497,17 +1506,37 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         """
         List instances for the current job.
 
+        A listing that misses some of the provider's zones is an error, since decisions
+        and reports made from it would treat the missing instances as gone. The exception
+        is while stop() is deleting the job's instances: then the instances that could be
+        listed are returned and the zones that could not are logged, so that cleanup still
+        reaches every instance it can.
+
         Returns:
             List of instance dictionaries
+
+        Raises:
+            IncompleteInstanceListError: If some zones could not be listed, except while
+                stop() is deleting the job's instances.
         """
         if not self._instance_manager:
             raise RuntimeError("Instance manager not initialized. Call start() first.")
 
         # Use job_id and include_non_job=False (or True if needed)
-        instances = await self._instance_manager.list_running_instances(
-            job_id=self._job_id,
-            include_non_job=False,
-        )
+        try:
+            instances = await self._instance_manager.list_running_instances(
+                job_id=self._job_id,
+                include_non_job=False,
+            )
+        except IncompleteInstanceListError as e:
+            if not self._tearing_down:
+                raise
+            self._logger.error(
+                f"{e}; continuing with the {len(e.instances)} instance(s) that could be "
+                "listed. Instances in those places may still be running and have to be "
+                "deleted by hand."
+            )
+            return e.instances
         return instances
 
     async def _provision_instances(self, count: int) -> list[str]:
@@ -1708,7 +1737,10 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
                     )
                     return instance_id
                 except Exception as e:
-                    self._logger.error(f"Failed to start instance: {e}", exc_info=True)
+                    # Usually a zone with no capacity, which the instance manager has
+                    # already reported; the traceback is for debugging only
+                    self._logger.error(f"Failed to start instance: {e}")
+                    self._logger.debug("Traceback:", exc_info=True)
                     return None
 
         # Create tasks for all instance creations

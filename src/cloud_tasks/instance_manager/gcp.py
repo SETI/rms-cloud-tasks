@@ -19,9 +19,10 @@ import shortuuid
 from google.api_core.exceptions import NotFound  # type: ignore[import-not-found, import-untyped]
 from google.cloud import billing, compute_v1  # type: ignore[import-not-found, import-untyped]
 
+from ..common.base import IncompleteInstanceListError
 from ..common.config import GCPConfig
 from ..common.gcp_credentials import load_runner_credentials
-from .instance_manager import InstanceManager
+from .instance_manager import InstanceManager, NoInstanceTypeError
 
 shortuuid.set_alphabet("abcdefghijklmnopqrstuvwxyz0123456789")
 
@@ -1475,7 +1476,7 @@ class GCPComputeInstanceManager(InstanceManager):
 
         if not avail_instance_types:
             await self._report_no_instance_types(constraints)
-            raise ValueError("No instance type meets requirements")
+            raise NoInstanceTypeError("No instance type meets requirements")
 
         use_spot = constraints.get("use_spot")
         if use_spot is None:
@@ -1519,7 +1520,9 @@ class GCPComputeInstanceManager(InstanceManager):
                     zone_pricing_data[(machine_type, zone, boot_disk_type)] = price_info
 
         if len(zone_pricing_data) == 0:
-            raise ValueError("No pricing data found for any instance types")
+            raise NoInstanceTypeError(
+                self._describe_unpriced_instance_types(avail_instance_types, constraints)
+            )
 
         # Select instance with the lowest price
         priced_instances = [
@@ -1771,10 +1774,12 @@ class GCPComputeInstanceManager(InstanceManager):
             if len(candidate_zones) == 1
             else f"any of {', '.join(candidate_zones)}"
         )
+        # Running out of capacity is routine, and the provider's message says what
+        # happened; the traceback is only worth reading when it is a fault of ours
         self._logger.error(
-            f"Failed to create {pricing_model} instance ({instance_type}) in {where}: {last_error}",
-            exc_info=last_error,
+            f"Failed to create {pricing_model} instance ({instance_type}) in {where}: {last_error}"
         )
+        self._logger.debug("Traceback of the last failure:", exc_info=last_error)
         raise last_error
 
     async def restart_instance(self, instance_id: str, zone: str | None = None) -> None:
@@ -1869,7 +1874,10 @@ class GCPComputeInstanceManager(InstanceManager):
             List of instance dictionaries with id, type, state, creation_time, and zone.
 
         Raises:
-            ValueError: If no zone or region is specified and listing all zones fails
+            ValueError: If no zone is specified and listing the zones of the region fails
+            IncompleteInstanceListError: If the instances of some zones could not be
+                listed; it holds the instances of the zones that could be, and each failed
+                zone's exception. A zone is never silently left out of the result.
         """
         if job_id:
             self._logger.debug(f"Listing running instances with job_id filter '{job_id}'")
@@ -1880,21 +1888,7 @@ class GCPComputeInstanceManager(InstanceManager):
 
         # If zones are specified, only query those zones
         if self._zones:
-            for zone_name in self._zones:
-                # List instances in the specified zone
-                self._logger.debug(f"Listing instances in zone {zone_name}")
-                request = compute_v1.ListInstancesRequest(project=self._project_id, zone=zone_name)
-
-                try:
-                    instances_list = self._get_compute_client().list(request=request)
-                    instances.extend(
-                        self._standardize_instance_data(instances_list, job_id, include_non_job)
-                    )
-                except Exception as e:
-                    self._logger.error(
-                        f"Error listing instances in zone {zone_name}: {e}", exc_info=True
-                    )
-                    raise
+            zone_names = list(self._zones)
         else:
             self._logger.debug(f"Listing instances in all zones of region {self._region}")
 
@@ -1903,46 +1897,49 @@ class GCPComputeInstanceManager(InstanceManager):
                 zones_request = compute_v1.ListZonesRequest(project=self._project_id)
                 zones = self._zones_client.list(request=zones_request)
 
-                # Filter zones by region if specified
-                filtered_zones = []
-                for zone in zones:
-                    # Extract region from zone name (e.g., us-central1-a -> us-central1)
-                    zone_region = "-".join(zone.name.split("-")[:-1])
-
-                    # Add to filtered list if in target region or no region filter
-                    if zone_region == self._region:
-                        filtered_zones.append(zone)
-
-                if not filtered_zones:
-                    self._logger.warning(f"No zones found in region {self._region}")
-                    return []  # Return empty list if no zones match the region filter
-
-                # For each zone, list instances
-                for zone in filtered_zones:
-                    self._logger.debug(f"Listing instances in zone {zone.name}")
-                    request = compute_v1.ListInstancesRequest(
-                        project=self._project_id, zone=zone.name
-                    )
-
-                    try:
-                        instances_list = self._get_compute_client().list(request=request)
-                        instances.extend(
-                            self._standardize_instance_data(instances_list, job_id, include_non_job)
-                        )
-                    except Exception as e:
-                        self._logger.warning(
-                            f"Error listing instances in zone {zone.name}: {e}", exc_info=True
-                        )
-                        # Continue to next zone instead of failing
-                        continue
+                # Keep the zones in the region (e.g., us-central1-a -> us-central1)
+                zone_names = [
+                    zone.name
+                    for zone in zones
+                    if "-".join(zone.name.split("-")[:-1]) == self._region
+                ]
             except Exception as e:
                 error_msg = f"Error listing zones in project {self._project_id}: {e}"
                 if "permission" in str(e).lower():
                     error_msg += "\nYou may not have sufficient permissions to list zones."
 
                 self._logger.error(error_msg)
-                raise ValueError(error_msg)
+                raise ValueError(error_msg) from e
 
+            if not zone_names:
+                self._logger.warning(f"No zones found in region {self._region}")
+                return []  # Return empty list if no zones match the region filter
+
+        # A zone that can't be listed fails the whole listing rather than being left out:
+        # a listing that is silently missing a zone reads as instances that don't exist,
+        # and the scaling loop would start more to replace them (#63). The other zones are
+        # still listed, and the error carries their instances, for a caller such as the
+        # end of a job that must act on every instance it can find.
+        failures: dict[str, Exception] = {}
+        for zone_name in zone_names:
+            self._logger.debug(f"Listing instances in zone {zone_name}")
+            request = compute_v1.ListInstancesRequest(project=self._project_id, zone=zone_name)
+
+            try:
+                instances_list = self._get_compute_client().list(request=request)
+                instances.extend(
+                    self._standardize_instance_data(instances_list, job_id, include_non_job)
+                )
+            except Exception as e:
+                self._logger.error(
+                    f"Error listing instances in zone {zone_name}: {e}", exc_info=True
+                )
+                failures[zone_name] = e
+
+        if failures:
+            raise IncompleteInstanceListError(instances, failures) from next(
+                iter(failures.values())
+            )
         return instances
 
     def _get_boot_disk_info(
@@ -1972,7 +1969,21 @@ class GCPComputeInstanceManager(InstanceManager):
         # The 'source' field of the attached_disk is a URL to the actual disk resource.
         # We need to parse it to get the disk name and zone.
         # Example: https://www.googleapis.com/compute/v1/projects/your-project/zones/your-zone/disks/your-disk-name
-        disk_url_parts = boot_disk.source.split("/")
+        disk_url_parts = (boot_disk.source or "").split("/")
+        if (
+            len(disk_url_parts) < 4
+            or disk_url_parts[-4] != "zones"
+            or not disk_url_parts[-3]
+            or disk_url_parts[-2] != "disks"
+            or not disk_url_parts[-1]
+        ):
+            # An insert that failed before its disk was made can leave no usable
+            # source; there is then no disk to ask about.
+            self._logger.warning(
+                f"Boot disk of instance '{instance.name}' has no usable source "
+                f"({boot_disk.source!r}); reporting its disk details as unknown"
+            )
+            return None, None, None, None
         disk_name = disk_url_parts[-1]
         # Zone is two parts before the disk name in the URL
         # The URL structure implies: projects/PROJECT_ID/zones/ZONE/disks/DISK_NAME
@@ -2031,6 +2042,28 @@ class GCPComputeInstanceManager(InstanceManager):
         """
         instances = []
         for instance in instances_list:
+            # Decide whether the instance belongs in the result before asking anything
+            # more about it. Looking up a boot disk is a separate API call per
+            # instance, and the zone can hold instances of other jobs whose disks are
+            # missing or unreadable (an insert that failed partway leaves exactly
+            # that); those must not cost this job its view of its own pool.
+            inst_job_id = None
+            if instance.tags and instance.tags.items:
+                for tag in instance.tags.items:
+                    if tag.startswith(self._JOB_ID_TAG_PREFIX):
+                        inst_job_id = tag[len(self._JOB_ID_TAG_PREFIX) :]
+                        break
+            if inst_job_id is not None and job_id and inst_job_id != job_id:
+                self._logger.debug(
+                    f"Skipping instance {instance.name} because it has job_id {inst_job_id}"
+                )
+                continue
+            if inst_job_id is None and not include_non_job:
+                self._logger.debug(
+                    f"Skipping instance {instance.name} because it has no job_id tag"
+                )
+                continue
+
             # Extract instance type from URL (e.g., ".../machineTypes/n1-standard-1")
             instance_type = instance.machine_type.split("/")[-1]
 
@@ -2069,23 +2102,8 @@ class GCPComputeInstanceManager(InstanceManager):
                 self._logger.error(
                     f"Unknown instance state for instance {instance.name}: {instance.status}"
                 )
-            if instance.tags and instance.tags.items:
-                for tag in instance.tags.items:
-                    if tag.startswith(self._JOB_ID_TAG_PREFIX):
-                        inst_job_id = tag[len(self._JOB_ID_TAG_PREFIX) :]
-                        if job_id and inst_job_id != job_id:
-                            self._logger.debug(
-                                f"Skipping instance {instance.name} because it has job_id "
-                                f"{inst_job_id}"
-                            )
-                            break
-                        instance_info["job_id"] = inst_job_id
-                        break
-            if "job_id" not in instance_info and not include_non_job:
-                self._logger.debug(
-                    f"Skipping instance {instance.name} because it has no job_id tag"
-                )
-                continue  # Skip if no job_id tag found
+            if inst_job_id is not None:
+                instance_info["job_id"] = inst_job_id
 
             # Add IP addresses if available
             if instance.network_interfaces and len(instance.network_interfaces) > 0:

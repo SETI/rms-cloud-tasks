@@ -14,7 +14,7 @@ import boto3  # type: ignore[import-not-found, import-untyped]
 from botocore.exceptions import ClientError  # type: ignore[import-not-found, import-untyped]
 
 from ..common.config import AWSConfig
-from .instance_manager import InstanceManager
+from .instance_manager import InstanceManager, NoInstanceTypeError
 
 # Notes:
 # - AWS EC2 instances are per-region, not per-zone
@@ -325,6 +325,8 @@ class AWSEC2InstanceManager(InstanceManager):
                 "name": instance type name
                 "processor_type": processor type
                 "performance_rank": performance rank of the instance type
+                "cpu_rank": the same rank, which min_cpu_rank and max_cpu_rank are
+                    compared with
                 "vcpu": number of vCPUs
                 "mem_gb": amount of RAM in GB
                 "local_ssd_gb": amount of local SSD storage in GB
@@ -347,7 +349,7 @@ class AWSEC2InstanceManager(InstanceManager):
         # Paginate through all instance types
         for page in paginator.paginate():
             for instance_type in page["InstanceTypes"]:
-                if constraints["instance_types"]:
+                if constraints.get("instance_types"):
                     match_ok = False
                     for type_filter in constraints["instance_types"]:
                         if re.match(type_filter, instance_type["InstanceType"]):
@@ -390,6 +392,8 @@ class AWSEC2InstanceManager(InstanceManager):
                     "vcpu": instance_type["VCpuInfo"]["DefaultVCpus"],
                     "processor_type": processor_family,
                     "performance_rank": performance_rank,
+                    # The constraints min_cpu_rank and max_cpu_rank read cpu_rank
+                    "cpu_rank": performance_rank,
                     "architecture": instance_type["ProcessorInfo"]["SupportedArchitectures"][0],
                     "mem_gb": instance_type["MemoryInfo"]["SizeInMiB"] / 1024.0,
                     "boot_disk_gb": 0,  # Will fill in later
@@ -412,6 +416,30 @@ class AWSEC2InstanceManager(InstanceManager):
                     instance_types[instance_info["name"]] = instance_info
 
         return instance_types
+
+    @staticmethod
+    def _effective_boot_disk_type(constraints: dict[str, Any] | None) -> str:
+        """Return the boot disk type that pricing uses: boot_disk_type, or gp3 if unset.
+
+        Parameters:
+            constraints: The boot disk constraints given to get_instance_pricing.
+
+        Returns:
+            str: The lowercased boot disk type.
+        """
+        boot_disk_type = (constraints or {}).get("boot_disk_type") or "gp3"
+        return str(boot_disk_type).lower()
+
+    def _priced_boot_disk_types(self, constraints: dict[str, Any]) -> list[str]:
+        """Return the single boot disk type AWS pricing uses, gp3 unless set.
+
+        Parameters:
+            constraints: The constraints given to get_instance_pricing.
+
+        Returns:
+            list[str]: The boot disk type.
+        """
+        return [self._effective_boot_disk_type(constraints)]
 
     async def get_instance_pricing(
         self,
@@ -464,13 +492,17 @@ class AWSEC2InstanceManager(InstanceManager):
         if self._region is None:
             raise RuntimeError("Region must be specified")
 
-        boot_disk_type = "gp3"
-        if boot_disk_constraints is not None:
-            boot_disk_type = boot_disk_constraints.get("boot_disk_type", "gp3")
-            if boot_disk_type is not None:
-                boot_disk_type = boot_disk_type.lower()
-                if boot_disk_type not in ["gp2", "gp3", "io1", "io2", "st1", "sc1", "standard"]:
-                    raise ValueError(f"Invalid boot disk type: {boot_disk_type}")
+        boot_disk_type = self._effective_boot_disk_type(boot_disk_constraints)
+        if boot_disk_type not in [
+            "gp2",
+            "gp3",
+            "io1",
+            "io2",
+            "st1",
+            "sc1",
+            "standard",
+        ]:
+            raise ValueError(f"Invalid boot disk type: {boot_disk_type}")
 
         if use_spot:
             # Spot pricing
@@ -1056,7 +1088,7 @@ class AWSEC2InstanceManager(InstanceManager):
 
         if not avail_instance_types:
             await self._report_no_instance_types(constraints)
-            raise ValueError("No instance type meets requirements")
+            raise NoInstanceTypeError("No instance type meets requirements")
 
         pricing_data = await self.get_instance_pricing(
             avail_instance_types,
@@ -1079,7 +1111,9 @@ class AWSEC2InstanceManager(InstanceManager):
                     zone_pricing_data[(machine_type, zone, boot_disk_type)] = price_info
 
         if len(zone_pricing_data) == 0:
-            raise ValueError("No pricing data found for any instance types")
+            raise NoInstanceTypeError(
+                self._describe_unpriced_instance_types(avail_instance_types, constraints)
+            )
 
         # Select instance with the lowest price
         priced_instances = [

@@ -1,10 +1,13 @@
 """Tests for cloud_tasks.instance_manager: InstanceManager and provider factory."""
 
+import logging
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from cloud_tasks.common.config import ProviderConfig
+from cloud_tasks.common.config import AWSConfig, ProviderConfig
+from cloud_tasks.instance_manager.aws import AWSEC2InstanceManager
 from cloud_tasks.instance_manager.instance_manager import (
     InstanceManager,
     InstancePricingResult,
@@ -707,6 +710,85 @@ class TestDescribeConstraintRelaxations:
         assert "2 instance type(s)" in lines[0]
         assert "min_cpu" in lines[1]
 
+    def test_orders_alternatives_by_the_types_they_admit(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Alternatives are ordered by how many types they admit, not how many fail them.
+
+        Three types fail only min_cpu, but relaxing it to the nearest one's 16 CPUs admits
+        that one alone; the two ARM types that fail only the architecture are both admitted.
+        """
+        x86 = [
+            dict(instance_types[0], name=f"x86-{vcpu}-{index}", vcpu=vcpu)
+            for index, vcpu in enumerate([16, 2, 2])
+        ]
+        arm = [
+            dict(instance_types[1], name=f"arm-{vcpu}", vcpu=vcpu, architecture="ARM64")
+            for vcpu in [32, 64]
+        ]
+        lines = instance_manager.describe_constraint_relaxations(
+            x86 + arm, {"architecture": "X86_64", "min_cpu": 32}
+        )
+        assert lines == [
+            "architecture would have to accept ARM64, and 2 instance type(s) would match",
+            "min_cpu would have to come down from 32 to 16, and 1 instance type(s) would match",
+        ]
+
+    def test_instance_types_relaxation_counts_every_type_the_pattern_matches(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A quoted name becomes one more pattern, which matches as the constraint does."""
+        n2 = [dict(instance_types[0], name=name) for name in ["n2-standard-4", "n2-standard-48"]]
+        lines = instance_manager.describe_constraint_relaxations(n2, {"instance_types": ["^c4-"]})
+        assert lines == [
+            "instance_types would have to accept n2-standard-4, and 2 instance type(s) would match"
+        ]
+
+    def test_counts_types_against_every_constraint_once_relaxed(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A relaxation is counted against every constraint, not only those it relaxes.
+
+        With CPU wasting allowed, lowering min_memory_per_task to 8 GB fits two tasks on
+        each 16-GB ARM type, which then breaks max_tasks_per_instance, so only the 8-GB
+        type is admitted and the architecture alternative, which admits two, comes first.
+        """
+        base = instance_types[0]
+        x86 = [
+            dict(base, name=f"x86-{vcpu}-{index}", vcpu=vcpu, mem_gb=32)
+            for vcpu in [2, 1]
+            for index in range(2)
+        ]
+        arm = [
+            dict(base, name=f"arm-{index}", vcpu=2, mem_gb=mem_gb, architecture="ARM64")
+            for index, mem_gb in enumerate([8, 16, 16])
+        ]
+        constraints = {
+            "architecture": "ARM64",
+            "min_cpu": 8,
+            "min_memory_per_task": 32,
+            "max_tasks_per_instance": 1,
+            "cpus_per_task": 1,
+            "allow_cpu_wasting": True,
+        }
+        lines = instance_manager.describe_constraint_relaxations(x86 + arm, constraints)
+        assert lines == [
+            "architecture would have to accept X86_64 and min_cpu would have to come down "
+            "from 8 to 2, and 2 instance type(s) would match",
+            "min_cpu would have to come down from 8 to 2 and min_memory_per_task would have "
+            "to come down from 32 to 8, and 1 instance type(s) would match",
+        ]
+
+    def test_use_spot_relaxation_counts_types_without_spot(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Relaxing use_spot means running on demand, which every type allows."""
+        no_spot = [dict(info, supports_spot=False) for info in instance_types]
+        lines = instance_manager.describe_constraint_relaxations(no_spot, {"use_spot": True})
+        assert lines == [
+            "use_spot would have to accept not supported, and 2 instance type(s) would match"
+        ]
+
     def test_equality_constraints_say_what_is_available(self, instance_manager, instance_types):
         """There is no "closer" architecture, so the report says what there is instead."""
         lines = instance_manager.describe_constraint_relaxations(
@@ -715,6 +797,217 @@ class TestDescribeConstraintRelaxations:
         assert lines == [
             "architecture would have to accept X86_64, and 2 instance type(s) would match"
         ]
+
+
+class TestExplainInstanceTypeSelection:
+    """Validates the per-type and boot disk explanations of what the constraints rule out."""
+
+    @pytest.fixture
+    def instance_manager(self) -> InstanceManager:
+        """A concrete instance manager; only the base class methods are exercised."""
+        return _concrete_instance_manager()
+
+    @pytest.fixture
+    def instance_types(self) -> list[dict[str, Any]]:
+        """Two GCP-style instance types with different boot disk support."""
+        return [
+            {
+                "name": "n2-standard-4",
+                "vcpu": 4,
+                "mem_gb": 16,
+                "local_ssd_gb": 0,
+                "architecture": "X86_64",
+                "supports_spot": True,
+                "supported_boot_disk_types": ["pd-standard", "pd-balanced"],
+            },
+            {
+                "name": "c4-standard-4",
+                "vcpu": 4,
+                "mem_gb": 15,
+                "local_ssd_gb": 0,
+                "architecture": "X86_64",
+                "supports_spot": True,
+                "supported_boot_disk_types": ["hd-balanced"],
+            },
+        ]
+
+    def test_boot_disk_types_rule_out_types_that_support_none_of_them(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """An instance type that can't use any configured boot disk type can't be started."""
+        n2, c4 = instance_types
+        constraints = {"boot_disk_types": ["pd-balanced"]}
+        assert instance_manager._instance_matches_constraints(n2, constraints)
+        assert not instance_manager._instance_matches_constraints(c4, constraints)
+
+    def test_boot_disk_types_only_apply_when_the_provider_says_what_is_supported(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A provider that doesn't report boot disk support isn't filtered on it."""
+        n2 = dict(instance_types[0])
+        del n2["supported_boot_disk_types"]
+        assert instance_manager._instance_matches_constraints(
+            n2, {"boot_disk_types": ["hd-balanced"]}
+        )
+
+    def test_unmet_boot_disk_types_are_reported(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Boot disk types that no instance type supports are named, with what is supported."""
+        lines = instance_manager.describe_unmet_constraints(
+            instance_types, {"boot_disk_types": "pd-extreme"}
+        )
+        assert lines == [
+            "boot_disk_types: needs pd-extreme, available: hd-balanced, pd-standard, pd-balanced"
+        ]
+
+    def test_describe_rejected_instance_types_names_each_failed_constraint(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Each rejected type gets one line naming every constraint it fails."""
+        lines = instance_manager.describe_rejected_instance_types(
+            instance_types,
+            {"boot_disk_types": ["pd-balanced"], "min_total_memory": 16, "max_cpu": 8},
+        )
+        assert lines == [
+            "c4-standard-4: min_total_memory needs >= 16, has 15; "
+            "boot_disk_types needs pd-balanced, has hd-balanced"
+        ]
+
+    def test_describe_rejected_instance_types_is_empty_when_all_match(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Nothing is listed when nothing is ruled out."""
+        assert instance_manager.describe_rejected_instance_types(instance_types, {}) == []
+
+    @pytest.mark.asyncio
+    async def test_explain_no_instance_types_returns_the_explanation(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """The explanation names the constraint no type meets and what would allow one."""
+        instance_manager.get_available_instance_types = AsyncMock(  # type: ignore[method-assign]
+            return_value={info["name"]: info for info in instance_types}
+        )
+
+        lines = await instance_manager.explain_no_instance_types({"min_cpu": 8})
+
+        assert lines[0] == (
+            "No instance type meets the requirements. Of the 2 instance types offered here:"
+        )
+        assert "    min_cpu: needs >= 8, closest available 4" in lines
+        assert any("min_cpu would have to come down from 8 to 4" in line for line in lines)
+
+    @pytest.mark.asyncio
+    async def test_report_no_instance_types_logs_the_explanation_and_each_type(
+        self,
+        instance_manager: InstanceManager,
+        instance_types: list[dict[str, Any]],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A run that can't choose a type logs the summary and each type's reasons as errors.
+
+        The run is where the answer is needed, so the per-type reasons are not held back
+        for -vv.
+        """
+        instance_manager.get_available_instance_types = AsyncMock(  # type: ignore[method-assign]
+            return_value={info["name"]: info for info in instance_types}
+        )
+
+        with caplog.at_level(logging.WARNING):
+            await instance_manager._report_no_instance_types({"min_cpu": 8})
+
+        errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert errors[0].startswith("No instance type meets the requirements")
+        assert "    c4-standard-4: min_cpu needs >= 8, has 4" in errors
+        assert "    n2-standard-4: min_cpu needs >= 8, has 4" in errors
+
+    def test_rejected_types_nearest_to_qualifying_come_first(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Types that fail fewer constraints are listed first, whatever their names."""
+        lines = instance_manager.describe_rejected_instance_types(
+            instance_types, {"min_cpu": 8, "min_total_memory": 16}
+        )
+        # c4 fails both, n2 only min_cpu, so n2 comes first despite its name
+        assert [line.split(":")[0] for line in lines] == ["n2-standard-4", "c4-standard-4"]
+
+    def test_unknown_boot_disk_support_counts_as_meeting_the_constraint(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A type that doesn't report disk support isn't counted against boot_disk_types.
+
+        Otherwise a summary over many types could say no type meets boot_disk_types when
+        one of them, whose support isn't known, was only ruled out by something else.
+        """
+        unknown = dict(instance_types[0], name="unknown-disks", vcpu=2)
+        del unknown["supported_boot_disk_types"]
+        c4 = instance_types[1]
+        lines = instance_manager.describe_unmet_constraints(
+            [unknown, c4], {"boot_disk_types": ["pd-balanced"], "min_cpu": 4}
+        )
+        assert lines == []
+
+    def test_boot_disk_relaxation_counts_types_supporting_any_quoted_type(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """Accepting the quoted boot disk types lets in every type that supports one of them."""
+        both = dict(
+            instance_types[1],
+            name="c4-mixed",
+            supported_boot_disk_types=["pd-balanced", "hd-balanced"],
+        )
+        lines = instance_manager.describe_constraint_relaxations(
+            [*instance_types, both], {"boot_disk_types": ["pd-extreme"]}
+        )
+        # n2 and c4-mixed support pd-balanced; c4 supports only hd-balanced
+        assert lines == [
+            "boot_disk_types would have to accept pd-standard, pd-balanced, and 2 instance "
+            "type(s) would match"
+        ]
+
+    def test_architecture_relaxation_counts_only_the_quoted_architecture(
+        self, instance_manager: InstanceManager, instance_types: list[dict[str, Any]]
+    ) -> None:
+        """A single quoted value lets in only the types that have exactly that value."""
+        arm = dict(instance_types[0], name="arm-4", architecture="ARM64")
+        lines = instance_manager.describe_constraint_relaxations(
+            [instance_types[0], arm], {"architecture": "RISCV"}
+        )
+        assert lines == [
+            "architecture would have to accept X86_64, and 1 instance type(s) would match"
+        ]
+
+
+@pytest.mark.asyncio
+async def test_aws_available_instance_types_without_constraints() -> None:
+    """The AWS catalogue can be listed with no constraints, as the no-match explanation does."""
+    page = {
+        "InstanceTypes": [
+            {
+                "InstanceType": "m8g.large",
+                "BareMetal": False,
+                "SupportedUsageClasses": ["on-demand", "spot"],
+                "VCpuInfo": {"DefaultVCpus": 2},
+                "ProcessorInfo": {"SupportedArchitectures": ["arm64"]},
+                "MemoryInfo": {"SizeInMiB": 8192},
+            }
+        ]
+    }
+    ec2 = MagicMock()
+    ec2.get_paginator.return_value.paginate.return_value = [page]
+    with patch("cloud_tasks.instance_manager.aws.boto3.client", return_value=ec2):
+        manager = AWSEC2InstanceManager(AWSConfig(region="us-west-2"))
+        instance_types = await manager.get_available_instance_types()
+
+    assert list(instance_types) == ["m8g.large"]
+    m8g = instance_types["m8g.large"]
+    # min_cpu_rank and max_cpu_rank read cpu_rank, which is the performance rank
+    assert m8g["cpu_rank"] == m8g["performance_rank"]
+    rank = m8g["cpu_rank"]
+    assert manager.describe_constraint_relaxations([m8g], {"min_cpu_rank": rank + 1}) == [
+        f"min_cpu_rank would have to come down from {rank + 1} to {rank}, and 1 instance "
+        "type(s) would match"
+    ]
 
 
 class TestZoneSelection:
@@ -1075,3 +1368,55 @@ class TestBootDiskSizePerTask:
         # 8 vCPUs at 10 GB each is more than the 4 tasks at 10 GB each
         assert instance_manager._get_boot_disk_size(instance_info, constraints) == 80
         assert instance_manager._get_boot_disk_size(instance_info, {}) == 10
+
+
+class TestDescribeUnpricedInstanceTypes:
+    """Validates the message for instance types that qualify but have no price."""
+
+    def test_names_the_types_the_pricing_model_and_the_boot_disks(self) -> None:
+        """The message says how many types qualified, a few of them, and what was asked for."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-central1"
+        types: dict[str, dict[str, Any]] = {f"c4-standard-{n}": {} for n in (2, 4, 8, 16, 32, 48)}
+
+        message = manager._describe_unpriced_instance_types(
+            types, {"use_spot": True, "boot_disk_types": "pd-balanced"}
+        )
+
+        assert message.startswith(
+            "6 instance type(s) meet the requirements (c4-standard-16, c4-standard-2, "
+            "c4-standard-32, c4-standard-4, c4-standard-48, and 1 more), but no spot price "
+            "was found for any of them in region us-central1 with boot disk type(s) "
+            "pd-balanced, so none can be chosen."
+        )
+
+    def test_on_demand_without_boot_disk_types(self) -> None:
+        """Without boot disk types, the message doesn't mention them."""
+        manager = _concrete_instance_manager()
+        manager._region = "us-east-1"
+
+        message = manager._describe_unpriced_instance_types({"m5.large": {}}, {})
+
+        assert "(m5.large), but no on-demand price was found" in message
+        assert "boot disk type(s)" not in message
+
+    def test_names_the_boot_disk_type_aws_pricing_used(self) -> None:
+        """For AWS the message names boot_disk_type, or the gp3 default, which pricing uses.
+
+        AWS pricing ignores boot_disk_types, so naming it would describe a setting that
+        had no effect.
+        """
+        from cloud_tasks.instance_manager.aws import AWSEC2InstanceManager
+
+        manager = AWSEC2InstanceManager.__new__(AWSEC2InstanceManager)
+        manager._region = "us-east-1"
+
+        set_type = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_type": "GP2", "boot_disk_types": ["io1"]}
+        )
+        default_type = manager._describe_unpriced_instance_types(
+            {"m5.large": {}}, {"boot_disk_types": ["io1"]}
+        )
+
+        assert "in region us-east-1 with boot disk type(s) gp2," in set_type
+        assert "in region us-east-1 with boot disk type(s) gp3," in default_type

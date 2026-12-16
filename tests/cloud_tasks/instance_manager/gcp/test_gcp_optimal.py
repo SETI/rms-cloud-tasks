@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from cloud_tasks.instance_manager.gcp import GCPComputeInstanceManager
+from cloud_tasks.instance_manager.instance_manager import NoInstanceTypeError
 
 from .conftest import (
     LSSD_PREEMPTIBLE_PRICE,
@@ -92,7 +93,7 @@ async def test_get_optimal_instance_type_no_matches(
     }
 
     # Act & Assert
-    with pytest.raises(ValueError, match="No instance type meets requirements"):
+    with pytest.raises(NoInstanceTypeError, match="No instance type meets requirements"):
         await gcp_instance_manager_n1_n2.get_optimal_instance_type(constraints)
 
 
@@ -268,7 +269,7 @@ async def test_get_optimal_instance_type_no_pricing_data(
     }
     mocker.patch.object(gcp_instance_manager_n1_n2, "get_instance_pricing", return_value={})
     # Act & Assert
-    with pytest.raises(ValueError, match="No pricing data found for any instance types"):
+    with pytest.raises(NoInstanceTypeError, match="no on-demand price was found for any of them"):
         await gcp_instance_manager_n1_n2.get_optimal_instance_type(constraints)
 
 
@@ -377,7 +378,7 @@ async def test_get_optimal_instance_type_all_missing_pricing(
     ] + boot_disk_pricing_default_skus
 
     # Act & Assert
-    with pytest.raises(ValueError, match="No pricing data found for any instance types"):
+    with pytest.raises(NoInstanceTypeError, match="no on-demand price was found for any of them"):
         await gcp_instance_manager_n1_n2.get_optimal_instance_type(constraints)
 
 
@@ -400,7 +401,7 @@ async def test_get_optimal_instance_type_reports_the_constraints_that_excluded_e
     }
 
     with caplog.at_level(logging.ERROR, logger="cloud_tasks.instance_manager.gcp"):
-        with pytest.raises(ValueError, match="No instance type meets requirements"):
+        with pytest.raises(NoInstanceTypeError, match="No instance type meets requirements"):
             await gcp_instance_manager_n1_n2.get_optimal_instance_type(constraints)
 
     reported = " ".join(" ".join(record.getMessage().split()) for record in caplog.records)
@@ -422,7 +423,7 @@ async def test_get_optimal_instance_type_reports_conflicting_constraints(
     constraints = {"min_cpu": 4, "max_total_memory": 8, "use_spot": False}
 
     with caplog.at_level(logging.ERROR, logger="cloud_tasks.instance_manager.gcp"):
-        with pytest.raises(ValueError, match="No instance type meets requirements"):
+        with pytest.raises(NoInstanceTypeError, match="No instance type meets requirements"):
             await gcp_instance_manager_n1_n2.get_optimal_instance_type(constraints)
 
     # The report is wrapped for the log, so compare against it as one run of text

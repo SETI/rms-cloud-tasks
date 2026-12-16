@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
+from cloud_tasks.common.base import IncompleteInstanceListError
 from cloud_tasks.common.config import Config, RunConfig
 from cloud_tasks.instance_manager.instance_manager import InstanceManager
 from cloud_tasks.instance_manager.orchestrator import InstanceOrchestrator
@@ -1417,6 +1418,54 @@ async def test_terminate_all_instances_deletes_the_stopped_ones_too(
     }
 
 
+def _incomplete_listing() -> IncompleteInstanceListError:
+    """A listing in which zone b could not be read and zone a held one instance."""
+    return IncompleteInstanceListError(
+        [_make_instance("in-zone-a")], {"us-central1-b": RuntimeError("permission denied")}
+    )
+
+
+@pytest.mark.asyncio
+async def test_stop_terminates_the_instances_of_the_zones_it_could_list(
+    orchestrator: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A zone that can't be listed doesn't stop shutdown deleting the instances found."""
+    orchestrator._running = True
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        side_effect=_incomplete_listing()
+    )
+    orchestrator._instance_manager.terminate_instance = AsyncMock()
+
+    with caplog.at_level(logging.ERROR):
+        await orchestrator.stop()
+
+    orchestrator._instance_manager.terminate_instance.assert_awaited_once_with(
+        "in-zone-a", "us-central1-a"
+    )
+    assert "us-central1-b: permission denied" in caplog.text
+    assert "deleted by hand" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("running", [True, False], ids=["running", "status-only"])
+async def test_list_job_instances_is_strict_outside_teardown(
+    orchestrator: Any, running: bool
+) -> None:
+    """Outside teardown, a listing missing a zone is an error, not a smaller pool.
+
+    That holds for a stopped orchestrator too, such as the one the status command uses,
+    which would otherwise report the instances of an unreadable zone as not there.
+    """
+    orchestrator._running = running
+    orchestrator._instance_manager.list_running_instances = AsyncMock(
+        side_effect=_incomplete_listing()
+    )
+
+    with pytest.raises(IncompleteInstanceListError, match="us-central1-b"):
+        await orchestrator.list_job_instances()
+    assert not orchestrator._tearing_down
+
+
 @pytest.mark.asyncio
 async def test_terminate_all_instances_survives_one_that_will_not_go(
     orchestrator: Any,
@@ -1576,3 +1625,37 @@ async def test_an_instance_without_a_zone_still_terminates(
     await orchestrator.terminate_all_instances()
 
     orchestrator._instance_manager.terminate_instance.assert_awaited_once_with("no-zone", None)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_instance_creation_is_one_line_with_the_traceback_at_debug(
+    orchestrator: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A zone with no capacity is routine: the error is one line, the traceback debug only."""
+    import logging
+
+    orchestrator._optimal_instance_info = {
+        "name": "n2-standard-4",
+        "boot_disk_type": "pd-balanced",
+        "boot_disk_iops": None,
+        "boot_disk_throughput": None,
+        "zone": "us-central1-*",
+        "boot_disk_gb": 10,
+    }
+    orchestrator._image_uri = "image"
+    orchestrator._instance_manager.start_instance = AsyncMock(
+        side_effect=RuntimeError("503 ZONE_RESOURCE_POOL_EXHAUSTED")
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        created = await orchestrator._create_instances(
+            1, "#!/bin/bash", asyncio.Semaphore(1), set()
+        )
+
+    assert created == []
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert [r.getMessage() for r in errors] == [
+        "Failed to start instance: 503 ZONE_RESOURCE_POOL_EXHAUSTED"
+    ]
+    assert errors[0].exc_info is None
+    assert any(r.levelno == logging.DEBUG and r.exc_info for r in caplog.records)

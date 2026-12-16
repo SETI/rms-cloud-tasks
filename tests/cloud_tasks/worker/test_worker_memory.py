@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import os
+import signal
 import sys
 import time
 from collections.abc import Callable
@@ -10,6 +12,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 
+from cloud_tasks.worker import worker as worker_module
 from cloud_tasks.worker.worker import Worker, WorkerData
 
 #: Signature of the callable a Worker is constructed with, as built by the
@@ -276,7 +279,11 @@ async def test_handle_results_memory_error_logs_nonretriable_exception_event(
         await asyncio.wait_for(asyncio.gather(handler_task, stop_task), timeout=3.0)
 
     mock_log.assert_awaited_once_with(
-        "task1", retry=False, elapsed_time=ANY, exception="MemoryError traceback"
+        "task1",
+        retry=False,
+        elapsed_time=ANY,
+        exception="MemoryError traceback",
+        peak_memory_gb=None,
     )
 
 
@@ -326,3 +333,174 @@ def test_max_memory_accepts_small_positive_value(
     monkeypatch.setattr(sys, "argv", ["worker.py", "--max-memory-allowed-per-task", "0.25"])
     worker = Worker(mock_worker_function)
     assert worker._data.max_memory_allowed_per_task == 0.25
+
+
+_ALLOCATE_200_MB = "block = b'x' * (200 * 1024 * 1024)\n"
+
+
+def _reap(process: Any) -> None:
+    """Kill a test's child process if it is still running, reap it and close it.
+
+    A child left running would otherwise hold up interpreter shutdown, since
+    multiprocessing joins its non-daemon children at exit with no timeout.
+
+    Parameters:
+        process: The multiprocessing process to clean up.
+    """
+    if process.is_alive():
+        process.kill()
+    process.join(timeout=10)
+    process.close()
+
+
+@pytest.mark.skipif(not hasattr(os, "wait4"), reason="peak memory needs os.wait4")
+def test_task_process_reports_its_own_peak_memory() -> None:
+    """A task process that finishes reports the memory it used, not the worker's."""
+    p = worker_module._TASK_PROCESS_CLASS(target=exec, args=(_ALLOCATE_200_MB,))
+    p.start()
+    try:
+        p.join(timeout=60)
+
+        assert p.exitcode == 0
+        peak = worker_module._peak_memory_gb(p)
+        assert peak is not None
+        # 200 MB of data plus the interpreter, but not gigabytes
+        assert 200 / 1024 <= peak < 1.0
+    finally:
+        _reap(p)
+
+
+@pytest.mark.skipif(not hasattr(os, "wait4"), reason="peak memory needs os.wait4")
+def test_task_process_killed_for_memory_still_reports_its_peak() -> None:
+    """A task killed by SIGKILL, as the OOM killer does, still has a known peak.
+
+    Such a task writes no output of its own, so the worker's measurement is the only
+    record of how much memory it was using.
+    """
+    code = _ALLOCATE_200_MB + "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+    p = worker_module._TASK_PROCESS_CLASS(target=exec, args=(code,))
+    p.start()
+    try:
+        p.join(timeout=60)
+
+        assert p.exitcode == -signal.SIGKILL
+        peak = worker_module._peak_memory_gb(p)
+        assert peak is not None
+        assert peak >= 200 / 1024
+    finally:
+        _reap(p)
+
+
+def test_peak_memory_is_unknown_before_the_process_is_reaped() -> None:
+    """No figure is reported for a process that has not been reaped."""
+    process = MagicMock()
+    process._popen.rusage = None
+    assert worker_module._peak_memory_gb(process) is None
+    assert worker_module._peak_memory_gb(object()) is None
+
+
+@pytest.mark.parametrize(
+    ("platform", "max_rss", "expected"), [("linux", 1024**2, 1.0), ("darwin", 512 * 1024**2, 0.5)]
+)
+def test_peak_memory_units(
+    monkeypatch: pytest.MonkeyPatch, platform: str, max_rss: int, expected: float
+) -> None:
+    """ru_maxrss is kilobytes on Linux and bytes on macOS; both are reported in GB."""
+    monkeypatch.setattr(worker_module.sys, "platform", platform)
+    process = MagicMock()
+    process._popen.rusage.ru_maxrss = max_rss
+    assert worker_module._peak_memory_gb(process) == expected
+
+
+@pytest.mark.asyncio
+async def test_handle_results_reports_peak_memory_of_a_task_that_died(
+    worker: Any, mock_queue: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A task that exits without a result has its peak memory in the task_exited event."""
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(worker_module.sys, "platform", "linux")
+    mock_proc = MagicMock()
+    mock_proc.is_alive.return_value = False
+    mock_proc.exitcode = -9
+    mock_proc.pid = 1234
+    mock_proc._popen.rusage.ru_maxrss = 3 * 1024**2  # kilobytes
+
+    worker._task_queue = mock_queue
+    worker._running = True
+    worker._data.retry_on_exit = False
+    worker._processes = {
+        1: {
+            "process": mock_proc,
+            "task": {"task_id": "task1", "ack_id": "ack1"},
+            "start_time": time.time(),
+        }
+    }
+
+    with patch.object(worker, "_log_task_exited", new_callable=AsyncMock) as mock_log:
+
+        async def stop_when_done() -> None:
+            """Wait for the exit to be handled, then stop the worker."""
+            start_time = time.time()
+            while time.time() - start_time < 2.0 and worker._num_tasks_exited == 0:
+                await asyncio.sleep(0.01)
+            worker._running = False
+
+        await asyncio.wait_for(
+            asyncio.gather(
+                asyncio.create_task(worker._handle_results()),
+                asyncio.create_task(stop_when_done()),
+            ),
+            timeout=3.0,
+        )
+
+    mock_log.assert_awaited_once_with(
+        "task1", retry=False, elapsed_time=ANY, exit_code=-9, peak_memory_gb=3.0
+    )
+
+
+# Forks a subprocess that sleeps for 30 seconds holding the task's copy of its sentinel
+# pipe, writes that subprocess's PID to PIDFILE, and exits
+_FORK_A_SLEEPER = (
+    "import os, time\n"
+    "pid = os.fork()\n"
+    "if pid == 0:\n"
+    "    time.sleep(30)\n"
+    "    os._exit(0)\n"
+    "with open(PIDFILE, 'w') as f:\n"
+    "    f.write(str(pid))\n"
+)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+@pytest.mark.skipif(not hasattr(os, "wait4"), reason="peak memory needs os.wait4")
+@pytest.mark.asyncio
+async def test_wait_for_exit_reaps_a_task_whose_subprocess_outlives_it(tmp_path: Any) -> None:
+    """A task is reaped when it exits, even if a subprocess it started is still running.
+
+    The subprocess holds the task's sentinel pipe open, which would keep Process.join from
+    seeing the exit.
+    """
+    pidfile = tmp_path / "subprocess.pid"
+    p = worker_module._TASK_PROCESS_CLASS(
+        target=exec, args=(_FORK_A_SLEEPER, {"PIDFILE": str(pidfile)})
+    )
+    p.start()
+    try:
+        assert await worker_module._wait_for_exit(p, 20)
+        assert p.exitcode == 0
+        assert worker_module._peak_memory_gb(p) is not None
+    finally:
+        if pidfile.exists():
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+        _reap(p)
+
+
+@pytest.mark.asyncio
+async def test_wait_for_exit_gives_up_on_a_running_process() -> None:
+    """A process that is still running after the timeout is reported as not exited."""
+    process = MagicMock()
+    process.exitcode = None
+    start = time.monotonic()
+    assert not await worker_module._wait_for_exit(process, 0.2)
+    assert time.monotonic() - start >= 0.2

@@ -51,10 +51,16 @@ class TaskDatabase:
                 hostname TEXT,
                 result TEXT,
                 exception TEXT,
-                exit_code INTEGER
+                exit_code INTEGER,
+                peak_memory_gb REAL
             )
         """
         )
+        # A database made before peak_memory_gb existed gains the column, so that a
+        # --continue of an older job can record it for the tasks still to run
+        task_columns = {row["name"] for row in cursor.execute("PRAGMA table_info(tasks)")}
+        if "peak_memory_gb" not in task_columns:
+            cursor.execute("ALTER TABLE tasks ADD COLUMN peak_memory_gb REAL")
 
         # Create events table
         cursor.execute(
@@ -193,6 +199,7 @@ class TaskDatabase:
             "completed_at": completed_at,
             "elapsed_time": event.get("elapsed_time"),
             "hostname": event.get("hostname"),
+            "peak_memory_gb": event.get("peak_memory_gb"),
         }
 
         if event_type == "task_completed":
@@ -213,12 +220,13 @@ class TaskDatabase:
             "result",
             "exception",
             "exit_code",
+            "peak_memory_gb",
         ]
         cursor.execute(
             """
             UPDATE tasks
             SET status = ?, retry = ?, completed_at = ?, elapsed_time = ?,
-                hostname = ?, result = ?, exception = ?, exit_code = ?
+                hostname = ?, result = ?, exception = ?, exit_code = ?, peak_memory_gb = ?
             WHERE task_id = ?
             """,
             [update_fields.get(c) for c in update_task_columns] + [task_id],
