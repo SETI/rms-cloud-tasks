@@ -986,3 +986,52 @@ async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
             await worker._visibility_renewal_worker()
 
     mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
+
+
+@pytest.mark.asyncio
+async def test_visibility_renewal_skips_a_task_handled_meanwhile(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """A task handled after it was picked for renewal is not renewed.
+
+    Its message has been acknowledged or given back; extending it would hide a task that
+    was given back for another full visibility timeout.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    mock_queue = AsyncMock()
+    mock_queue.get_max_visibility_timeout = MagicMock(return_value=1000)
+    worker._task_queue = mock_queue
+    now = 1_000_000.0
+    for worker_id in (1, 2):
+        mock_process = MagicMock()
+        mock_process.is_alive.return_value = False
+        worker._processes[worker_id] = {
+            "worker_id": worker_id,
+            "process": mock_process,
+            "start_time": now - 1000,
+            "last_renewal_time": now,
+            "task": {"task_id": f"t{worker_id}", "ack_id": f"ack-{worker_id}"},
+            "reported": (False, "done"),
+        }
+
+    async def extend(ack_id: str, seconds: int) -> None:
+        # While the first is renewed, the second task's result is handled
+        worker._processes.pop(2, None)
+
+    mock_queue.extend_message_visibility = AsyncMock(side_effect=extend)
+    ticks = [now]
+
+    def clock() -> float:
+        ticks[0] += 101
+        return ticks[0]
+
+    async def stop(delay: float) -> None:
+        worker._running = False
+
+    with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
+        with patch("asyncio.sleep", side_effect=stop):
+            await worker._visibility_renewal_worker()
+
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)

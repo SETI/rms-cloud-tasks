@@ -1992,11 +1992,18 @@ class Worker:
                             # could not be sent, is held for as long as the queue allows, so
                             # that no other worker runs it meanwhile
 
-                            # extend_message_visibility will automatically clip
-                            # to the maximum value allowed
-                            await self._task_queue.extend_message_visibility(
-                                process_data["task"]["ack_id"], extension
-                            )
+                            async with self._process_ops_semaphore:
+                                # Rechecked, and renewed, holding the semaphore: meanwhile the
+                                # task may have been handled, and its message acknowledged or
+                                # given back, which an extension must not follow. The result
+                                # handler holds it while it does that.
+                                if self._processes.get(worker_id) is not process_data:
+                                    continue
+                                # extend_message_visibility will automatically clip
+                                # to the maximum value allowed
+                                await self._task_queue.extend_message_visibility(
+                                    process_data["task"]["ack_id"], extension
+                                )
                             process_data["last_renewal_time"] = current_time
                             logger.debug(
                                 f"Renewed visibility timeout for worker #{worker_id} "
