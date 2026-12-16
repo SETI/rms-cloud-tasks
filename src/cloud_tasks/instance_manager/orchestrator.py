@@ -992,12 +992,26 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
         """
         if instance_id in self._keepalive_first_seen:
             return
-        self._keepalive_first_seen[instance_id] = now
-        if (
-            instance_id in self._keepalive_last_heard
-            and instance_id not in self._startup_terminations_pending
-        ):
+        if self._started_before_it_was_tracked(instance_id):
             self._reset_startup_failures()
+        self._keepalive_first_seen[instance_id] = now
+
+    def _started_before_it_was_tracked(self, instance_id: str) -> bool:
+        """Whether a listed instance sent its first keep-alive before it was tracked.
+
+        Parameters:
+            instance_id: The ID of a running or starting instance of this job.
+
+        Returns:
+            bool: True if it has no startup clock, as before its first listing or after a
+            restart, but has been heard from, and is not being terminated for failing to
+            start.
+        """
+        return (
+            instance_id not in self._keepalive_first_seen
+            and instance_id in self._keepalive_last_heard
+            and instance_id not in self._startup_terminations_pending
+        )
 
     def _reset_startup_failures(self) -> None:
         """Clear the count of startup failures, since an instance has started successfully.
@@ -1045,11 +1059,15 @@ export RMS_CLOUD_TASKS_RETRY_ON_EXCEPTION={self._run_config.retry_on_exception}
             # An instance may have sent its first keep-alive while this waited for the
             # lock, which resets the count. One that was being created meanwhile is not
             # tracked yet, which leaves its first keep-alive waiting for a check to list
-            # it; list the pool now, when no instance can be created, and credit it.
-            now = time.time()
+            # it; list the pool now, when no instance can be created, and credit it. Its
+            # startup clock is left for the check to start: a candidate restarted
+            # meanwhile must not get one, or the rest of that check would take it for
+            # the overdue instance it was before the restart.
             for instance in await self.list_job_instances():
-                if instance["state"] in ("running", "starting"):
-                    self._track_listed_instance(instance["id"], now)
+                if instance["state"] in ("running", "starting") and (
+                    self._started_before_it_was_tracked(instance["id"])
+                ):
+                    self._reset_startup_failures()
             if not self._too_many_startup_failures():
                 return False
             failures = self._startup_failures_wedged + self._startup_failures_silent
