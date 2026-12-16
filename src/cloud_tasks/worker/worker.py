@@ -39,6 +39,98 @@ from ..queue_manager import QueueManager, create_queue
 MP_CTX = multiprocessing.get_context("spawn")
 
 
+if hasattr(os, "wait4"):
+    from multiprocessing import popen_spawn_posix
+    from multiprocessing.context import SpawnProcess
+
+    class _RusagePopen(popen_spawn_posix.Popen):
+        """Spawn a task process and reap it with wait4, keeping its resource usage.
+
+        This is multiprocessing's own Popen.poll with os.waitpid replaced by os.wait4,
+        which also returns the child's resource usage. The kernel keeps the child's peak
+        resident set size whatever ends it, so this measures a task killed for using too
+        much memory in the same way as one that finished.
+        """
+
+        rusage: Any = None
+
+        def poll(self, flag: int = os.WNOHANG) -> int | None:
+            if self.returncode is None:
+                try:
+                    pid, sts, rusage = os.wait4(self.pid, flag)
+                except OSError:
+                    # Child process not yet created
+                    return None
+                if pid == self.pid:
+                    self.rusage = rusage
+                    self.returncode = os.waitstatus_to_exitcode(sts)
+            return self.returncode
+
+    class _TaskProcess(SpawnProcess):
+        """A spawned process whose resource usage is recorded when it is reaped."""
+
+        @staticmethod
+        def _Popen(process_obj: Any) -> Any:  # noqa: N802
+            return _RusagePopen(process_obj)
+
+    _TASK_PROCESS_CLASS: Any = _TaskProcess
+else:  # pragma: no cover
+    # Windows has no wait4, so peak memory is not measured there
+    _TASK_PROCESS_CLASS = MP_CTX.Process
+
+
+def _peak_memory_gb(process: Any) -> float | None:
+    """Return the peak memory of a reaped task process, in GB.
+
+    This is the largest resident set size of the task process, or of any of its own
+    child processes that it waited for. It is an upper bound on the task's own use: on
+    Linux the kernel also counts what the worker process was using when it started the
+    task process, before that process began running Python.
+
+    Parameters:
+        process: The task's multiprocessing process.
+
+    Returns:
+        The peak resident set size in GB (1024**3 bytes), rounded to the nearest MB, or
+        None if the process has not been reaped yet or the platform does not report it.
+    """
+    rusage = getattr(getattr(process, "_popen", None), "rusage", None)
+    max_rss = getattr(rusage, "ru_maxrss", None)
+    if not isinstance(max_rss, int):
+        return None
+    # ru_maxrss is in kilobytes on Linux and in bytes on macOS
+    peak_bytes = max_rss if sys.platform == "darwin" else max_rss * 1024
+    return round(peak_bytes / 1024**3, 3)
+
+
+#: How often, in seconds, a task process is checked while waiting for it to exit
+_EXIT_POLL_INTERVAL = 0.05
+
+
+async def _wait_for_exit(process: Any, timeout: float) -> bool:
+    """Wait for a task process to exit and reap it, without blocking the event loop.
+
+    The process's exit status is checked every _EXIT_POLL_INTERVAL seconds, which reaps
+    the process, recording its peak memory, as soon as it has exited. Process.join
+    instead blocks the event loop, and it waits for the process's sentinel pipe to
+    close; a subprocess the task started can hold that pipe open after the task has
+    exited, and join then returns without reaping it.
+
+    Parameters:
+        process: The task's multiprocessing process.
+        timeout: The longest to wait, in seconds.
+
+    Returns:
+        True if the process has exited, False if it is still running after `timeout`.
+    """
+    deadline = time.monotonic() + timeout
+    while process.exitcode is None:
+        if time.monotonic() >= deadline:
+            return False
+        await asyncio.sleep(_EXIT_POLL_INTERVAL)
+    return True
+
+
 # Type aliases for multiprocessing objects
 # We use Any because MyPy doesn't handle multiprocessing types well
 MP_Queue = Any  # multiprocessing.Queue
@@ -908,7 +1000,13 @@ class Worker:
             await self._event_logger_queue.send_message(new_event)
 
     async def _log_task_completed(
-        self, task_id: str, *, retry: bool, elapsed_time: float, result: Any
+        self,
+        task_id: str,
+        *,
+        retry: bool,
+        elapsed_time: float,
+        result: Any,
+        peak_memory_gb: float | None = None,
     ) -> None:
         """Log a task completed event."""
         await self._log_event(
@@ -917,12 +1015,19 @@ class Worker:
                 "task_id": task_id,
                 "retry": retry,
                 "elapsed_time": elapsed_time,
+                "peak_memory_gb": peak_memory_gb,
                 "result": result,
             }
         )
 
     async def _log_task_exception(
-        self, task_id: str, *, retry: bool, elapsed_time: float, exception: str
+        self,
+        task_id: str,
+        *,
+        retry: bool,
+        elapsed_time: float,
+        exception: str,
+        peak_memory_gb: float | None = None,
     ) -> None:
         """Log a task exception event."""
         await self._log_event(
@@ -931,11 +1036,14 @@ class Worker:
                 "task_id": task_id,
                 "retry": retry,
                 "elapsed_time": elapsed_time,
+                "peak_memory_gb": peak_memory_gb,
                 "exception": exception,
             }
         )
 
-    async def _log_task_timed_out(self, task_id: str, *, retry: bool, runtime: float) -> None:
+    async def _log_task_timed_out(
+        self, task_id: str, *, retry: bool, runtime: float, peak_memory_gb: float | None = None
+    ) -> None:
         """Log a task timed out event."""
         await self._log_event(
             {
@@ -943,11 +1051,18 @@ class Worker:
                 "task_id": task_id,
                 "retry": retry,
                 "elapsed_time": runtime,
+                "peak_memory_gb": peak_memory_gb,
             }
         )
 
     async def _log_task_exited(
-        self, task_id: str, *, retry: bool, elapsed_time: float, exit_code: int
+        self,
+        task_id: str,
+        *,
+        retry: bool,
+        elapsed_time: float,
+        exit_code: int,
+        peak_memory_gb: float | None = None,
     ) -> None:
         """Log a task exited event."""
         await self._log_event(
@@ -956,6 +1071,7 @@ class Worker:
                 "task_id": task_id,
                 "retry": retry,
                 "elapsed_time": elapsed_time,
+                "peak_memory_gb": peak_memory_gb,
                 "exit_code": exit_code,
             }
         )
@@ -1252,8 +1368,11 @@ class Worker:
                             # time it exited. It's possible it's wedged, or that we were
                             # just lucky. Either way, we'll kill it off just to be safe.
                             p.kill()
+                            # Reap it, so that its peak memory is known for the event below
+                            await _wait_for_exit(p, 1)
 
                         elapsed_time = time.time() - process_data["start_time"]
+                        peak_memory_gb = _peak_memory_gb(p)
                         if retry == "exception":
                             self._num_tasks_exception += 1
                             logger.warning(
@@ -1267,6 +1386,7 @@ class Worker:
                                 retry=self._data.retry_on_exception,
                                 elapsed_time=elapsed_time,
                                 exception=result,
+                                peak_memory_gb=peak_memory_gb,
                             )
                             if self._data.retry_on_exception:
                                 self._num_tasks_retried += 1
@@ -1288,6 +1408,7 @@ class Worker:
                                 retry=False,
                                 elapsed_time=elapsed_time,
                                 exception=result,
+                                peak_memory_gb=peak_memory_gb,
                             )
                             await self._queue_acknowledge_task_with_logging(task)
                         elif retry:
@@ -1302,6 +1423,7 @@ class Worker:
                                 retry=True,
                                 elapsed_time=elapsed_time,
                                 result=result,
+                                peak_memory_gb=peak_memory_gb,
                             )
                             await self._queue_retry_task_with_logging(task)
                         else:
@@ -1315,6 +1437,7 @@ class Worker:
                                 retry=False,
                                 elapsed_time=elapsed_time,
                                 result=result,
+                                peak_memory_gb=peak_memory_gb,
                             )
                             await self._queue_acknowledge_task_with_logging(task)
                         del self._processes[worker_id]
@@ -1331,10 +1454,16 @@ class Worker:
                             exit_code = None
                         task = process_data["task"]
                         elapsed_time = time.time() - process_data["start_time"]
+                        peak_memory_gb = _peak_memory_gb(process_data["process"])
+                        peak_text = (
+                            f" at a peak of {peak_memory_gb:.3f} GB"
+                            if peak_memory_gb is not None
+                            else ""
+                        )
                         logger.warning(
-                            f"Worker #{worker_id} (PID {p.pid}) processing task "
-                            f'"{task["task_id"]}" exited prematurely in {elapsed_time:.1f} seconds '
-                            f"with exit code {exit_code}; "
+                            f"Worker #{worker_id} (PID {process_data['process'].pid}) processing "
+                            f'task "{task["task_id"]}" exited prematurely in {elapsed_time:.1f} '
+                            f"seconds{peak_text} with exit code {exit_code}; "
                             f"{'retrying' if self._data.retry_on_exit else 'not retrying'}"
                         )
                         await self._log_task_exited(
@@ -1342,6 +1471,7 @@ class Worker:
                             retry=self._data.retry_on_exit,
                             elapsed_time=elapsed_time,
                             exit_code=exit_code,
+                            peak_memory_gb=peak_memory_gb,
                         )
 
                         if self._data.retry_on_exit:
@@ -1562,7 +1692,7 @@ class Worker:
                             # Start a new process for this task
                             worker_id = self._next_worker_id
                             self._next_worker_id += 1
-                            p = MP_CTX.Process(
+                            p = _TASK_PROCESS_CLASS(
                                 target=self._worker_process_main,
                                 args=(
                                     worker_id,
@@ -1622,28 +1752,43 @@ class Worker:
                         f"{self._data.max_runtime} seconds (actual runtime {runtime:.1f} seconds); "
                         "terminating"
                     )
-                    # The retry flag must match what happens to the message below, or
-                    # the task database marks the task terminally timed out while the
-                    # message goes back on the queue for another attempt
-                    await self._log_task_timed_out(
-                        task["task_id"], retry=self._data.retry_on_timeout, runtime=runtime
-                    )
-
                     # Kill the process that exceeded runtime
                     try:
                         p.terminate()
-                        p.join(timeout=1)
+                        await _wait_for_exit(p, 1)
                         if p.is_alive():
                             logger.warning(
                                 f"Worker #{worker_id} (PID {p.pid}) did not terminate, killing"
                             )
                             p.kill()
-                            p.join(timeout=1)
+                            await _wait_for_exit(p, 1)
                     except Exception as e:
                         logger.error(
                             f"Error terminating process worker #{worker_id} (PID {p.pid}): {e}"
                         )
                         await self._log_non_fatal_exception(traceback.format_exc())
+
+                    # Logged after the process is gone, so that its peak memory is known.
+                    # The retry flag must match what happens to the message below, or
+                    # the task database marks the task terminally timed out while the
+                    # message goes back on the queue for another attempt
+                    try:
+                        await self._log_task_timed_out(
+                            task["task_id"],
+                            retry=self._data.retry_on_timeout,
+                            runtime=runtime,
+                            peak_memory_gb=_peak_memory_gb(p),
+                        )
+                    except Exception as e:
+                        # The process is already gone. A failure to report it must not
+                        # stop this monitor for every later task; the result handler
+                        # would then see the killed process as one that exited by itself.
+                        # The task is still retried or acknowledged as configured, even
+                        # though the job then has no outcome for it (#72).
+                        logger.error(
+                            f"Error logging the timeout of task {task['task_id']}: {e}",
+                            exc_info=True,
+                        )
 
                     # Mark task as failed in the queue
                     try:
