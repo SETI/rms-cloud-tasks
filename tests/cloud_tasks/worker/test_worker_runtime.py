@@ -503,6 +503,62 @@ async def test_exit_decision_survives_a_failed_event(mock_worker_function: Any) 
         assert worker._processes == {}
 
 
+@pytest.mark.asyncio
+async def test_reported_result_survives_a_failed_event(mock_worker_function: Any) -> None:
+    """A task that reported success is acknowledged even if its event had to be resent.
+
+    Sending its completion event fails after a termination notice; on the next pass the
+    task is still handled as completed, not as a process that exited without a result,
+    which after the notice would be retried and run again.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+        worker._data.retry_on_exit = False
+        worker._retry_interrupted_tasks()  # A termination notice has arrived
+
+        worker._running = True
+        mock_queue = AsyncMock()
+        worker._task_queue = mock_queue
+        mock_process = MagicMock()
+        mock_process.pid = 101
+        mock_process.is_alive.return_value = False
+        mock_process.exitcode = 0
+        worker._processes = {
+            1: {
+                "worker_id": 1,
+                "process": mock_process,
+                "start_time": time.time(),
+                "task": {"task_id": "t1", "data": {}, "ack_id": "ack-1"},
+            }
+        }
+        results = [(1, False, "done")]
+        result_queue = MagicMock()
+        result_queue.empty.side_effect = lambda: not results
+        result_queue.get_nowait.side_effect = lambda: results.pop(0)
+        worker._result_queue = result_queue
+
+        async def log_task_completed(*args: Any, **kwargs: Any) -> None:
+            if worker._log_task_completed.call_count == 1:
+                raise RuntimeError("publish failed")
+
+        worker._log_task_completed = AsyncMock(side_effect=log_task_completed)  # type: ignore[method-assign]
+        worker._log_task_exited = AsyncMock()  # type: ignore[method-assign]
+        worker._log_non_fatal_exception = AsyncMock()  # type: ignore[method-assign]
+
+        async def sleep(delay: float) -> None:
+            if delay != 1:  # The pause after the error lets the loop run again
+                worker._running = False
+
+        with patch("asyncio.sleep", side_effect=sleep):
+            await worker._handle_results()
+
+        assert worker._log_task_completed.call_count == 2
+        worker._log_task_exited.assert_not_called()
+        mock_queue.acknowledge_task.assert_called_once_with("ack-1")
+        mock_queue.retry_task.assert_not_called()
+        assert worker._processes == {}
+
+
 def test_shutdown_does_not_claim_retries_for_local_tasks(
     mock_worker_function: Any, tmp_path: Any
 ) -> None:

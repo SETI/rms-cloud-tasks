@@ -297,7 +297,10 @@ class AWSSQSQueue(QueueManager):
             List of task dictionaries, each containing:
                 - 'task_id' (str): Unique identifier for the task
                 - 'data' (Dict[str, Any]): Task payload/parameters
-                - 'receipt_handle' (str): SQS receipt handle used for completing or failing the task
+                - 'ack_id' (str): SQS receipt handle used for completing, failing, or
+                  extending the task; the worker reads it under this name, as for every
+                  queue
+                - 'receipt_handle' (str): The same receipt handle, under the SQS name
         """
         # SQS limits max_count to 10
         max_count = min(max_count, 10)
@@ -335,6 +338,7 @@ class AWSSQSQueue(QueueManager):
                         {
                             "task_id": body["task_id"],
                             "data": body["data"],
+                            "ack_id": message["ReceiptHandle"],
                             "receipt_handle": message["ReceiptHandle"],
                         }
                     )

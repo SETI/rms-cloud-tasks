@@ -1385,7 +1385,10 @@ class Worker:
                             )
                             exited_processes[worker_id] = (process_data, retry)
 
-                    # Now go through the result queue
+                    # Now go through the result queue. Each result is kept with its process
+                    # until it has been handled, so that if sending its event fails, a later
+                    # pass handles the result again rather than taking the process for one
+                    # that exited without reporting anything.
                     while not self._result_queue.empty():
                         worker_id, retry, result = self._result_queue.get_nowait()
 
@@ -1398,7 +1401,15 @@ class Worker:
                             )
                             continue
 
-                        process_data = self._processes[worker_id]
+                        self._processes[worker_id]["reported"] = (retry, result)
+
+                    reported = [
+                        (worker_id, process_data)
+                        for worker_id, process_data in self._processes.items()
+                        if "reported" in process_data
+                    ]
+                    for worker_id, process_data in reported:
+                        retry, result = process_data["reported"]
                         p = process_data["process"]
                         task = process_data["task"]
 
@@ -1786,12 +1797,20 @@ class Worker:
                                     f"{len(self._processes)}"
                                 )
                         if give_back:
-                            # Outside the semaphore: returning it is a call to the queue
-                            logger.info(
-                                f"Returning task {task['task_id']} to the queue unstarted, "
-                                "since the worker is shutting down"
-                            )
-                            await self._queue_retry_task_with_logging(task)
+                            if self._task_source is not None:
+                                # A task read from a local task file or factory can't be
+                                # put back
+                                logger.info(
+                                    f"Leaving task {task['task_id']} unstarted, since the "
+                                    "worker is shutting down"
+                                )
+                            else:
+                                # Outside the semaphore: returning it is a call to the queue
+                                logger.info(
+                                    f"Returning task {task['task_id']} to the queue unstarted, "
+                                    "since the worker is shutting down"
+                                )
+                                await self._queue_retry_task_with_logging(task)
                 else:
                     # If no tasks and using a local task file or function, we're done
                     if self._task_source is not None:

@@ -1,6 +1,7 @@
 """Tests for LocalTaskQueue and factory task queue behavior."""
 
 import asyncio
+import logging
 import os
 import sys
 import tempfile
@@ -340,6 +341,38 @@ async def test_feed_tasks_to_workers_returns_a_task_when_a_notice_comes_during_i
 
     assert worker._processes == {}
     mock_queue.retry_task.assert_called_once_with("ack-1")
+
+
+@pytest.mark.asyncio
+async def test_feed_tasks_to_workers_leaves_local_tasks_unstarted_during_a_notice(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A local task received during a notice is left unstarted, not said to be returned.
+
+    A local task file or factory can't take a task back.
+    """
+    with patch.object(sys, "argv", ["worker.py"]):
+        worker = Worker(lambda tid, data, w: (False, "done"), task_source=lambda: iter([]))
+    worker._running = True
+    worker._data.num_simultaneous_tasks = 1
+    mock_queue = AsyncMock()
+
+    async def receive_tasks(max_count: int) -> list[dict[str, Any]]:
+        assert worker._data.termination_event is not None
+        worker._data.termination_event.set()
+        return [{"task_id": "t1", "data": {}, "ack_id": "ack-1"}]
+
+    mock_queue.receive_tasks = AsyncMock(side_effect=receive_tasks)
+    worker._task_queue = mock_queue
+    caplog.set_level(logging.INFO)
+    with patch("asyncio.sleep", side_effect=BreakLoopError("Break loop")):
+        with pytest.raises(BreakLoopError):
+            await worker._feed_tasks_to_workers()
+
+    assert worker._processes == {}
+    mock_queue.retry_task.assert_not_called()
+    assert "Leaving task t1 unstarted, since the worker is shutting down" in caplog.text
+    assert "Returning task" not in caplog.text
 
 
 @pytest.mark.asyncio
