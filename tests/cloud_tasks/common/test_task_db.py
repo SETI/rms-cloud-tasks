@@ -264,6 +264,35 @@ def test_get_task_statistics_peak_memory(tmp_path: Path) -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("retry_peak", "expected"),
+    [(1.0, 4.0), (None, 4.0), (6.0, 6.0)],
+    ids=["less", "unreported", "more"],
+)
+def test_peak_memory_is_the_largest_over_retries(
+    tmp_path: Path, retry_peak: float | None, expected: float
+) -> None:
+    """A retried task keeps the largest peak memory of any of its attempts.
+
+    The attempt that needed the most is what the task's memory has to be sized for, and
+    a retry that used less, or reported nothing, must not hide it.
+    """
+    db = TaskDatabase(str(tmp_path / "test.db"))
+    db.insert_task("t1", {})
+    db.update_task_from_event(
+        {"event_type": "task_exited", "task_id": "t1", "retry": True, "peak_memory_gb": 4.0}
+    )
+    db.update_task_from_event(
+        {"event_type": "task_completed", "task_id": "t1", "peak_memory_gb": retry_peak}
+    )
+
+    memory = db.get_task_statistics()["memory_stats"]
+    db.close()
+
+    assert memory["max"] == expected
+    assert memory["count"] == 1
+
+
 def test_get_task_statistics_no_peak_memory(tmp_path: Path) -> None:
     """get_task_statistics has empty memory statistics until a task reports its peak."""
     db = TaskDatabase(str(tmp_path / "test.db"))

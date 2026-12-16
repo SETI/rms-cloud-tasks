@@ -222,14 +222,19 @@ class TaskDatabase:
             "exit_code",
             "peak_memory_gb",
         ]
+        # peak_memory_gb keeps the largest peak over all of the task's attempts, so that a
+        # retry that used less memory, or reported none, doesn't hide what an earlier one
+        # needed. SQLite's MAX of two values is NULL if either is, hence the COALESCEs.
         cursor.execute(
             """
             UPDATE tasks
             SET status = ?, retry = ?, completed_at = ?, elapsed_time = ?,
-                hostname = ?, result = ?, exception = ?, exit_code = ?, peak_memory_gb = ?
+                hostname = ?, result = ?, exception = ?, exit_code = ?,
+                peak_memory_gb = MAX(COALESCE(?, peak_memory_gb), COALESCE(peak_memory_gb, ?))
             WHERE task_id = ?
             """,
-            [update_fields.get(c) for c in update_task_columns] + [task_id],
+            [update_fields.get(c) for c in update_task_columns]
+            + [update_fields["peak_memory_gb"], task_id],
         )
         conn.commit()
 
