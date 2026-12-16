@@ -1184,6 +1184,55 @@ def test_log_task_stats_smoke(tmp_path: Path, caplog: pytest.LogCaptureFixture) 
     assert len(caplog.records) >= 1
 
 
+def test_log_task_stats_reports_peak_memory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The summary includes the tasks' peak memory, and which task used the most."""
+    task_db = TaskDatabase(str(tmp_path / "test.db"))
+    for task_id, peak in [("t1", 0.5), ("t2", 1.5), ("t3", 4.0)]:
+        task_db.insert_task(task_id, {})
+        task_db.update_task_from_event(
+            {
+                "event_type": "task_completed",
+                "task_id": task_id,
+                "elapsed_time": 1.0,
+                "result": {},
+                "peak_memory_gb": peak,
+            }
+        )
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    log_task_stats(task_db, header="Summary:")
+    task_db.close()
+
+    lines = [record.getMessage() for record in caplog.records]
+    start = lines.index("  Peak memory statistics (3 task(s)):")
+    assert lines[start + 1 : start + 6] == [
+        "    Range:  0.500 to 4.000 GB (largest: task t3)",
+        "    Mean:   2.000 +/- 1.472 GB",
+        "    Median: 1.500 GB",
+        "    90th %: 3.500 GB",
+        "    95th %: 3.750 GB",
+    ]
+
+
+def test_log_task_stats_omits_peak_memory_until_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """With no task's peak memory known, the summary leaves the memory section out."""
+    task_db = TaskDatabase(str(tmp_path / "test.db"))
+    task_db.insert_task("t1", {})
+    task_db.update_task_from_event(
+        {"event_type": "task_completed", "task_id": "t1", "elapsed_time": 1.0, "result": {}}
+    )
+    caplog.set_level(logging.INFO)
+    caplog.clear()
+    log_task_stats(task_db, header="Summary:")
+    task_db.close()
+
+    assert "Peak memory" not in caplog.text
+
+
 @pytest.mark.parametrize(
     "seconds, expected",
     [

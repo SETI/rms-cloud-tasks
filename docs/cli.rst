@@ -602,6 +602,8 @@ queues as well, which discards those tasks.
 - Task counts by status
 - Total elapsed time and throughput (tasks/hour)
 - Task execution time statistics (range, mean, median, 90th/95th percentile)
+- Task peak memory statistics (range and the task that used the most, mean, median,
+  90th/95th percentile)
 - Exception summaries with counts
 - Spot termination tracking
 

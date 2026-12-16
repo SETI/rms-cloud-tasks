@@ -369,7 +369,10 @@ class TaskDatabase:
         Get comprehensive task statistics.
 
         Returns:
-            Dictionary with statistics
+            Dictionary with statistics. Its "memory_stats" entry describes the
+            peak_memory_gb of the tasks that reported one: "count", "min", "max",
+            "max_task_id" (the task that used the most), "mean", "std", "median", "p90"
+            and "p95". It is empty if no task has reported its peak memory.
         """
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -411,6 +414,34 @@ class TaskDatabase:
                 "std": float(np.std(elapsed_array)),
             }
 
+        # Get peak memory statistics for every task whose process reported one, whatever
+        # its outcome: a task killed for using too much memory matters most here
+        cursor.execute(
+            """
+            SELECT task_id, peak_memory_gb
+            FROM tasks
+            WHERE peak_memory_gb IS NOT NULL
+            ORDER BY peak_memory_gb
+            """
+        )
+        memory_rows = cursor.fetchall()
+        memory_stats: dict[str, Any] = {}
+        if memory_rows:
+            import numpy as np
+
+            peaks = np.array([row["peak_memory_gb"] for row in memory_rows])
+            memory_stats = {
+                "count": len(memory_rows),
+                "min": float(peaks[0]),
+                "max": float(peaks[-1]),
+                "max_task_id": memory_rows[-1]["task_id"],
+                "mean": float(np.mean(peaks)),
+                "std": float(np.std(peaks)),
+                "median": float(np.median(peaks)),
+                "p90": float(np.percentile(peaks, 90)),
+                "p95": float(np.percentile(peaks, 95)),
+            }
+
         # Get exception counts
         cursor.execute(
             """
@@ -448,6 +479,7 @@ class TaskDatabase:
             "time_stats": time_stats,
             "percentiles": percentiles,
             "elapsed_times": elapsed_times,
+            "memory_stats": memory_stats,
             "exception_counts": exception_counts,
             "spot_terminations": spot_terminations,
             "time_range": time_range,

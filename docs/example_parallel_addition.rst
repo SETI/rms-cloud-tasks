@@ -347,6 +347,12 @@ Periodic status summaries will be displayed showing:
       Median: 1.23 seconds
       90th %: 1.98 seconds
       95th %: 2.26 seconds
+    Peak memory statistics (100 task(s)):
+      Range:  0.029 to 0.034 GB (largest: task addition-task-000042)
+      Mean:   0.031 +/- 0.001 GB
+      Median: 0.031 GB
+      90th %: 0.032 GB
+      95th %: 0.033 GB
 
 Once all tasks complete, the ``run`` command automatically terminates all instances, deletes
 the queues, and prints a comprehensive final report:
@@ -376,6 +382,13 @@ the queues, and prints a comprehensive final report:
     Median: 1.19 seconds
     90th %: 1.69 seconds
     95th %: 1.99 seconds
+
+  Peak memory statistics (10000 task(s)):
+    Range:  0.028 to 0.036 GB (largest: task addition-task-007315)
+    Mean:   0.031 +/- 0.001 GB
+    Median: 0.031 GB
+    90th %: 0.032 GB
+    95th %: 0.033 GB
 
   Exceptions summary:
        10: ValueError: invalid input
