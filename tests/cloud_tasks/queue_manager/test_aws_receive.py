@@ -1,7 +1,9 @@
 """Tests that tasks received from SQS can be acknowledged and retried by the worker."""
 
 import json
+import signal
 import sys
+from collections.abc import Generator
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -35,14 +37,22 @@ def sqs_client() -> Any:
 
 
 @pytest.fixture
-def worker() -> Worker:
+def worker() -> Generator[Worker, None, None]:
     """A worker for an AWS job, for its queue helpers.
 
-    Returns:
+    Constructing a worker installs its own SIGINT and SIGTERM handlers; the previous ones
+    are put back afterwards, so that a later signal doesn't reach this test's worker.
+
+    Yields:
         Worker: The worker.
     """
-    with patch.object(sys, "argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
-        return Worker(lambda tid, data, w: (False, "done"))
+    old_handlers = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        with patch.object(sys, "argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+            yield Worker(lambda tid, data, w: (False, "done"))
+    finally:
+        for sig, handler in old_handlers.items():
+            signal.signal(sig, handler)
 
 
 @pytest.mark.asyncio
@@ -78,3 +88,15 @@ async def test_worker_acknowledges_an_sqs_task_by_its_receipt_handle(
     await worker._queue_acknowledge_task_with_logging(tasks[0])
 
     sqs_client.delete_message.assert_called_once_with(QueueUrl=QUEUE_URL, ReceiptHandle="receipt-1")
+
+
+def test_worker_fixture_puts_back_the_signal_handlers() -> None:
+    """The worker fixture leaves the SIGINT and SIGTERM handlers as it found them."""
+    before = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    fixture = worker.__wrapped__()  # type: ignore[attr-defined]
+    created = next(fixture)
+    assert isinstance(created, Worker)
+    with pytest.raises(StopIteration):
+        next(fixture)
+    after = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    assert after == before

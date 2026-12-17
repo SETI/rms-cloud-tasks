@@ -487,8 +487,16 @@ async def test_exit_decision_survives_a_failed_event(mock_worker_function: Any) 
         worker._log_task_exited = AsyncMock(side_effect=log_task_exited)  # type: ignore[method-assign]
         worker._log_non_fatal_exception = AsyncMock()  # type: ignore[method-assign]
 
+        pauses: list[float] = []
+
         async def sleep(delay: float) -> None:
-            if delay != 1:  # The pause after the error lets the loop run again
+            """Pause between passes; the loop stops after its second pass.
+
+            Parameters:
+                delay: The pause asked for.
+            """
+            pauses.append(delay)
+            if len(pauses) == 2:
                 worker._running = False
 
         with patch("asyncio.sleep", side_effect=sleep):
@@ -546,8 +554,16 @@ async def test_reported_result_survives_a_failed_event(mock_worker_function: Any
         worker._log_task_exited = AsyncMock()  # type: ignore[method-assign]
         worker._log_non_fatal_exception = AsyncMock()  # type: ignore[method-assign]
 
+        pauses: list[float] = []
+
         async def sleep(delay: float) -> None:
-            if delay != 1:  # The pause after the error lets the loop run again
+            """Pause between passes; the loop stops after its second pass.
+
+            Parameters:
+                delay: The pause asked for.
+            """
+            pauses.append(delay)
+            if len(pauses) == 2:
                 worker._running = False
 
         with patch("asyncio.sleep", side_effect=sleep):
@@ -602,8 +618,16 @@ async def test_result_handling_survives_a_failed_diagnostic_event(
             side_effect=RuntimeError("publish failed again")
         )
 
+        pauses: list[float] = []
+
         async def sleep(delay: float) -> None:
-            if delay != 1:  # The pause after the error lets the loop run again
+            """Pause between passes; the loop stops after its second pass.
+
+            Parameters:
+                delay: The pause asked for.
+            """
+            pauses.append(delay)
+            if len(pauses) == 2:
                 worker._running = False
 
         with patch("asyncio.sleep", side_effect=sleep):
@@ -612,6 +636,140 @@ async def test_result_handling_survives_a_failed_diagnostic_event(
         assert worker._log_task_completed.call_count == 2
         mock_queue.acknowledge_task.assert_called_once_with("ack-1")
         assert worker._processes == {}
+
+
+def _exited_process(pid: int) -> MagicMock:
+    """Make a mock task process that has exited.
+
+    Parameters:
+        pid: Its process ID.
+
+    Returns:
+        MagicMock: The process.
+    """
+    process = MagicMock()
+    process.pid = pid
+    process.is_alive.return_value = False
+    process.exitcode = 0
+    return process
+
+
+def _result_queue(results: list[tuple[int, Any, Any]]) -> MagicMock:
+    """Make a mock result queue that hands out the given results in turn.
+
+    Parameters:
+        results: (worker_id, retry, result) tuples; they are removed as they are taken.
+
+    Returns:
+        MagicMock: The queue.
+    """
+    queue = MagicMock()
+    queue.empty.side_effect = lambda: not results
+    queue.get_nowait.side_effect = lambda: results.pop(0)
+    return queue
+
+
+@pytest.mark.asyncio
+async def test_a_result_whose_event_fails_does_not_hold_up_others(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """One task's event that keeps failing doesn't keep another task from being handled.
+
+    The failing result stays with its process for the next pass.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    mock_queue = AsyncMock()
+    worker._task_queue = mock_queue
+    worker._processes = {
+        n: {
+            "worker_id": n,
+            "process": _exited_process(100 + n),
+            "start_time": time.time(),
+            "task": {"task_id": f"t{n}", "data": {}, "ack_id": f"ack-{n}"},
+        }
+        for n in (1, 2)
+    }
+    worker._result_queue = _result_queue([(1, False, "x" * 10), (2, False, "done")])
+
+    async def log_task_completed(task_id: str, **kwargs: Any) -> None:
+        """Send a completion event; t1's can never be sent.
+
+        Parameters:
+            task_id: The task.
+            **kwargs: The event's other fields.
+        """
+        if task_id == "t1":
+            raise RuntimeError("event too large")
+
+    worker._log_task_completed = AsyncMock(side_effect=log_task_completed)  # type: ignore[method-assign]
+    worker._log_non_fatal_exception = AsyncMock()  # type: ignore[method-assign]
+
+    async def stop(delay: float) -> None:
+        """Stop the loop after its first pass.
+
+        Parameters:
+            delay: The pause asked for.
+        """
+        worker._running = False
+
+    with patch("asyncio.sleep", side_effect=stop):
+        await worker._handle_results()
+
+    mock_queue.acknowledge_task.assert_called_once_with("ack-2")
+    assert list(worker._processes) == [1]
+    assert worker._processes[1]["reported"] == (False, "x" * 10)
+
+
+@pytest.mark.asyncio
+async def test_a_kept_result_is_counted_once(mock_worker_function: Callable[..., Any]) -> None:
+    """A result handled again after its event failed is counted once in the totals."""
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    worker._task_queue = AsyncMock()
+    worker._processes = {
+        1: {
+            "worker_id": 1,
+            "process": _exited_process(101),
+            "start_time": time.time(),
+            "task": {"task_id": "t1", "data": {}, "ack_id": "ack-1"},
+        }
+    }
+    worker._result_queue = _result_queue([(1, "memory_error", "MemoryError")])
+
+    async def log_task_exception(*args: Any, **kwargs: Any) -> None:
+        """Send an exception event; the first attempt fails.
+
+        Parameters:
+            *args: The event's fields.
+            **kwargs: The event's fields.
+        """
+        if worker._log_task_exception.call_count == 1:
+            raise RuntimeError("publish failed")
+
+    worker._log_task_exception = AsyncMock(side_effect=log_task_exception)  # type: ignore[method-assign]
+    worker._log_non_fatal_exception = AsyncMock()  # type: ignore[method-assign]
+    pauses: list[float] = []
+
+    async def sleep(delay: float) -> None:
+        """Pause between passes; the loop stops after its second pass.
+
+        Parameters:
+            delay: The pause asked for.
+        """
+        pauses.append(delay)
+        if len(pauses) == 2:
+            worker._running = False
+
+    with patch("asyncio.sleep", side_effect=sleep):
+        await worker._handle_results()
+
+    assert worker._log_task_exception.call_count == 2
+    assert worker._num_tasks_memory_exceeded == 1
+    assert worker._num_tasks_not_retried == 1
+    assert worker._processes == {}
 
 
 def test_shutdown_does_not_claim_retries_for_local_tasks(

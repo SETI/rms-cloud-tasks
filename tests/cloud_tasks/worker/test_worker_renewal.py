@@ -1002,7 +1002,8 @@ async def test_visibility_renewal_holds_a_finished_task_whose_result_is_waiting(
         with patch("asyncio.sleep", side_effect=stop):
             await worker._visibility_renewal_worker()
 
-    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
+    # Three checks of 100 seconds each
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 300)
 
 
 @pytest.mark.asyncio
@@ -1067,14 +1068,15 @@ async def test_visibility_renewal_skips_a_task_handled_meanwhile(
         with patch("asyncio.sleep", side_effect=stop):
             await worker._visibility_renewal_worker()
 
-    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
+    # Three checks of 100 seconds each
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 300)
 
 
 @pytest.mark.asyncio
 async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
     mock_worker_function: Callable[..., Any],
 ) -> None:
-    """A task that reports its result while its renewal waits gets the full extension.
+    """A task that reports its result while its renewal waits gets a waiting result's extension.
 
     It was picked for renewal while running, near its max_runtime; by the time the
     semaphore is free its result is waiting to be handled, and a renewal cut short to
@@ -1141,4 +1143,5 @@ async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
             with patch("asyncio.sleep", side_effect=stop):
                 await worker._visibility_renewal_worker()
 
-    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 1000)
+    # Three checks of 100 seconds each
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 300)
