@@ -129,6 +129,8 @@ async def test_receive_tasks(aws_queue, mock_sqs_client):
     assert tasks[0]["task_id"] == "test-task-id"
     assert tasks[0]["data"] == {"key": "value"}
     assert tasks[0]["receipt_handle"] == "test-receipt-handle"
+    # The worker acknowledges, retries, and extends a task by its ack_id
+    assert tasks[0]["ack_id"] == "test-receipt-handle"
 
 
 @pytest.mark.asyncio

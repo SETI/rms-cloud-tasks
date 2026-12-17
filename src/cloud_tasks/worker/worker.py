@@ -980,6 +980,11 @@ class Worker:
         # Semaphores for synchronizing process operations
         self._process_ops_semaphore = asyncio.Semaphore(1)  # For process creation/monitoring
         self._task_queue_semaphore = asyncio.Semaphore(1)  # For task queue operations
+        # Held while a task's message is settled (acknowledged or given back) or has its
+        # visibility extended, and only for that one call, so that an extension never
+        # follows a settlement. It is never held while events are sent, unlike the
+        # process semaphore, so renewals don't wait for those.
+        self._message_lock = asyncio.Lock()
 
         # Register signal handlers
         signal.signal(signal.SIGINT, self._signal_handler)
@@ -995,20 +1000,41 @@ class Worker:
         """Whether the worker is running on a spot instance."""
         return self._data.is_spot or self._data.simulate_spot_termination_after is not None
 
+    def _retry_interrupted_tasks(self) -> None:
+        """Put back on the queue any task whose process exits from now on.
+
+        Once the worker is shutting down, or the instance is about to be reclaimed, a
+        task process that exits without a result was interrupted rather than failed:
+        the same signal can reach it as reached the worker, or the instance can go.
+        Its task must run again elsewhere, whatever --retry-on-exit says about tasks
+        that exit on their own.
+
+        Tasks from a local task file or factory are left alone: they can't be put back,
+        and an event saying they will be retried would be false.
+        """
+        if self._task_source:
+            return
+        if not self._data.retry_on_exit:
+            logger.info("Tasks interrupted from now on will be retried, not acknowledged")
+            self._data.retry_on_exit = True
+
     def _signal_handler(self, signum: int, frame: Any) -> None:
         """Handle termination signals."""
         signal_name = signal.Signals(signum).name
         logger.warning(f"Received signal {signal_name}, initiating graceful shutdown")
         if self._data.shutdown_event is not None:
             self._data.shutdown_event.set()
+        self._retry_interrupted_tasks()
         signal.signal(signal.SIGINT, signal.SIG_DFL)  # So a second time will kill the process
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
     async def _queue_acknowledge_task_with_logging(self, task: dict[str, Any]) -> None:
         """Complete a task with logging of errors."""
         try:
-            async with self._task_queue_semaphore:
-                await self._task_queue.acknowledge_task(task["ack_id"])
+            async with self._message_lock:
+                async with self._task_queue_semaphore:
+                    await self._task_queue.acknowledge_task(task["ack_id"])
+                task["settled"] = True
         except Exception as e:
             logger.error(f"Error completing task {task['task_id']}: {e}", exc_info=True)
             await self._log_non_fatal_exception(traceback.format_exc())
@@ -1016,8 +1042,10 @@ class Worker:
     async def _queue_retry_task_with_logging(self, task: dict[str, Any]) -> None:
         """Fail a task with logging of errors."""
         try:
-            async with self._task_queue_semaphore:
-                await self._task_queue.retry_task(task["ack_id"])
+            async with self._message_lock:
+                async with self._task_queue_semaphore:
+                    await self._task_queue.retry_task(task["ack_id"])
+                task["settled"] = True
         except Exception as e:
             logger.error(f"Error failing task {task['task_id']}: {e}", exc_info=True)
             await self._log_non_fatal_exception(traceback.format_exc())
@@ -1175,6 +1203,37 @@ class Worker:
             queue_only=True,
         )
 
+    @staticmethod
+    def _aws_metadata_headers() -> dict[str, str]:
+        """Return the headers an AWS instance metadata request needs.
+
+        Instances that require IMDSv2 (the default for current AMIs) answer a request
+        without a session token with 401, so a token is requested first. If that fails,
+        no headers are returned and the request falls back to IMDSv1.
+
+        Returns:
+            dict[str, str]: The token header, or an empty dict.
+        """
+        try:
+            token_response = requests.put(
+                "http://169.254.169.254/latest/api/token",
+                headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
+                timeout=2,
+            )
+            if token_response.status_code == 200:
+                return {"X-aws-ec2-metadata-token": token_response.text}
+            logger.debug(
+                f"The metadata server refused a session token (HTTP "
+                f"{token_response.status_code}); falling back to IMDSv1"
+            )
+        except Exception:
+            # An instance that requires IMDSv2 will then answer 401, so say why
+            logger.debug(
+                "Could not get a metadata session token; falling back to IMDSv1",
+                exc_info=True,
+            )
+        return {}
+
     def _get_instance_identity(self) -> str:
         """Get the instance ID as known to the cloud provider.
 
@@ -1194,20 +1253,9 @@ class Worker:
         identity: str | None = None
         try:
             if self._data.provider == "AWS":
-                headers = {}
-                try:
-                    token_response = requests.put(
-                        "http://169.254.169.254/latest/api/token",
-                        headers={"X-aws-ec2-metadata-token-ttl-seconds": "21600"},
-                        timeout=2,
-                    )
-                    if token_response.status_code == 200:
-                        headers = {"X-aws-ec2-metadata-token": token_response.text}
-                except Exception:
-                    pass  # Fall back to IMDSv1
                 response = requests.get(
                     "http://169.254.169.254/latest/meta-data/instance-id",
-                    headers=headers,
+                    headers=self._aws_metadata_headers(),
                     timeout=2,
                 )
                 if response.status_code == 200:
@@ -1405,14 +1453,26 @@ class Worker:
                 # Update the number of active processes in case one of them has exited
                 # prematurely
                 async with self._process_ops_semaphore:
+                    # Whether to retry an exited task is decided when its exit is seen. A
+                    # shutdown signal or termination notice that arrives while the events
+                    # below are sent describes the tasks running then, not one that had
+                    # already exited on its own. The decision is kept with the process, so
+                    # that if sending its event fails and the exit is handled again on a
+                    # later pass, it is not decided again under a notice that came since.
                     exited_processes = {}
                     for worker_id, process_data in self._processes.items():
                         p = process_data["process"]
                         if not p.is_alive():
                             logger.debug(f"Worker #{worker_id} (PID {p.pid}) has exited")
-                            exited_processes[worker_id] = process_data
+                            retry = process_data.setdefault(
+                                "retry_on_exit", self._data.retry_on_exit
+                            )
+                            exited_processes[worker_id] = (process_data, retry)
 
-                    # Now go through the result queue
+                    # Now go through the result queue. Each result is kept with its process
+                    # until it has been handled, so that if sending its event fails, a later
+                    # pass handles the result again rather than taking the process for one
+                    # that exited without reporting anything.
                     while not self._result_queue.empty():
                         worker_id, retry, result = self._result_queue.get_nowait()
 
@@ -1425,138 +1485,217 @@ class Worker:
                             )
                             continue
 
-                        process_data = self._processes[worker_id]
-                        p = process_data["process"]
-                        task = process_data["task"]
+                        self._processes[worker_id]["reported"] = (retry, result)
 
-                        if worker_id not in exited_processes:
-                            # We caught this process between the time it sent a result and the
-                            # time it exited. It's possible it's wedged, or that we were
-                            # just lucky. Either way, we'll kill it off just to be safe.
-                            p.kill()
-                            # Reap it, so that its peak memory is known for the event below
-                            await _wait_for_exit(p, 1)
-
-                        elapsed_time = time.time() - process_data["start_time"]
-                        peak_memory_gb = _peak_memory_gb(p)
-                        if retry == "exception":
-                            self._num_tasks_exception += 1
-                            logger.warning(
-                                f"Worker #{worker_id} reported task {task['task_id']} raised "
-                                f"an unhandled exception in {elapsed_time:.1f} seconds, "
-                                f"{'retrying' if self._data.retry_on_exception else 'not retrying'}: "
-                                f"{result}"
-                            )
-                            await self._log_task_exception(
-                                task["task_id"],
-                                retry=self._data.retry_on_exception,
-                                elapsed_time=elapsed_time,
-                                exception=result,
-                                peak_memory_gb=peak_memory_gb,
-                            )
-                            if self._data.retry_on_exception:
-                                self._num_tasks_retried += 1
-                                await self._queue_retry_task_with_logging(task)
-                            else:
-                                self._num_tasks_not_retried += 1
-                                await self._queue_acknowledge_task_with_logging(task)
-                        elif retry == "memory_error":
-                            self._num_tasks_memory_exceeded += 1
-                            self._num_tasks_not_retried += 1
-                            logger.warning(
-                                f"Worker #{worker_id} reported task {task['task_id']} exceeded "
-                                "the memory limit"
-                                f"{f' of {self._data.max_memory_allowed_per_task} GB' if self._data.max_memory_allowed_per_task is not None else ''} "
-                                f"in {elapsed_time:.1f} seconds; not retrying"
-                            )
-                            await self._log_task_exception(
-                                task["task_id"],
-                                retry=False,
-                                elapsed_time=elapsed_time,
-                                exception=result,
-                                peak_memory_gb=peak_memory_gb,
-                            )
-                            await self._queue_acknowledge_task_with_logging(task)
-                        elif retry:
-                            self._num_tasks_retried += 1
-                            logger.info(
-                                f"Worker #{worker_id} reported task {task['task_id']} completed "
-                                f"in {elapsed_time:.1f} seconds but will be retried; result: "
-                                f"{result}"
-                            )
-                            await self._log_task_completed(
-                                task["task_id"],
-                                retry=True,
-                                elapsed_time=elapsed_time,
-                                result=result,
-                                peak_memory_gb=peak_memory_gb,
-                            )
-                            await self._queue_retry_task_with_logging(task)
-                        else:
-                            self._num_tasks_not_retried += 1
-                            logger.info(
-                                f"Worker #{worker_id} reported task {task['task_id']} completed "
-                                f"in {elapsed_time:.1f} seconds with no retry; result: {result}"
-                            )
-                            await self._log_task_completed(
-                                task["task_id"],
-                                retry=False,
-                                elapsed_time=elapsed_time,
-                                result=result,
-                                peak_memory_gb=peak_memory_gb,
-                            )
-                            await self._queue_acknowledge_task_with_logging(task)
-                        del self._processes[worker_id]
-                        if worker_id in exited_processes:
-                            del exited_processes[worker_id]
+                    reported = [
+                        (worker_id, process_data)
+                        for worker_id, process_data in self._processes.items()
+                        if "reported" in process_data
+                    ]
+                    # Each is handled on its own, so that one whose event can't be sent
+                    # doesn't hold up the others; it is kept, and handled again next pass
+                    for worker_id, process_data in reported:
+                        # Whatever happens, it reported a result and did not exit without one
+                        exited = exited_processes.pop(worker_id, None) is not None
+                        try:
+                            await self._handle_reported_result(worker_id, process_data, exited)
+                        except Exception as e:
+                            await self._log_result_handling_error(e)
 
                     # Check for processes that exited prematurely; we didn't get result messages
                     # from these
-                    for worker_id, process_data in exited_processes.items():
-                        self._num_tasks_exited += 1
+                    for worker_id, (process_data, retry) in exited_processes.items():
                         try:
-                            exit_code = process_data["process"].exitcode
-                        except Exception:  # pragma: no cover
-                            exit_code = None
-                        task = process_data["task"]
-                        elapsed_time = time.time() - process_data["start_time"]
-                        peak_memory_gb = _peak_memory_gb(process_data["process"])
-                        peak_text = (
-                            f" at a peak of {peak_memory_gb:.3f} GB"
-                            if peak_memory_gb is not None
-                            else ""
-                        )
-                        logger.warning(
-                            f"Worker #{worker_id} (PID {process_data['process'].pid}) processing "
-                            f'task "{task["task_id"]}" exited prematurely in {elapsed_time:.1f} '
-                            f"seconds{peak_text} with exit code {exit_code}; "
-                            f"{'retrying' if self._data.retry_on_exit else 'not retrying'}"
-                        )
-                        await self._log_task_exited(
-                            task["task_id"],
-                            retry=self._data.retry_on_exit,
-                            elapsed_time=elapsed_time,
-                            exit_code=exit_code,
-                            peak_memory_gb=peak_memory_gb,
-                        )
-
-                        if self._data.retry_on_exit:
-                            self._num_tasks_retried += 1
-                            await self._queue_retry_task_with_logging(task)
-                        else:
-                            self._num_tasks_not_retried += 1
-                            # If we're not retrying on exit, mark it as complete
-                            await self._queue_acknowledge_task_with_logging(task)
-
-                        del self._processes[worker_id]
+                            await self._handle_exited_process(worker_id, process_data, retry)
+                        except Exception as e:
+                            await self._log_result_handling_error(e)
 
                 # Sleep briefly to avoid CPU hogging
                 await asyncio.sleep(0.1)
 
             except Exception as e:
-                logger.error(f"Error handling results: {e}", exc_info=True)
-                await self._log_non_fatal_exception(traceback.format_exc())
+                await self._log_result_handling_error(e)
                 await asyncio.sleep(1)  # Wait a bit longer on error
+
+    async def _log_result_handling_error(self, error: Exception) -> None:
+        """Log an error handling a task's result or exit, and send a non_fatal_exception event.
+
+        Must be called from the except clause that caught the error.
+
+        Parameters:
+            error: The error.
+        """
+        logger.error(f"Error handling results: {error}", exc_info=True)
+        try:
+            await self._log_non_fatal_exception(traceback.format_exc())
+        except Exception as log_error:
+            # Sending it can fail for the same reason as the event that failed. Keep
+            # handling results regardless: a result kept after its event failed is handled
+            # again on the next pass.
+            logger.exception(f"Could not send a non_fatal_exception event: {log_error}")
+
+    async def _handle_reported_result(
+        self, worker_id: int, process_data: dict[str, Any], exited: bool
+    ) -> None:
+        """Report a task's result, settle its message, and stop tracking its process.
+
+        If this raises, as when the event can't be sent, the result stays with the process
+        and is handled again on the next pass.
+
+        Parameters:
+            worker_id: The task's worker number.
+            process_data: The task's entry in _processes, holding its "reported" result.
+            exited: Whether its process had been seen to exit.
+        """
+        retry, result = process_data["reported"]
+        # Counted once, though a result whose event could not be sent is handled again;
+        # every count is made before the event is sent, which can fail
+        count = not process_data.get("counted")
+        process_data["counted"] = True
+        p = process_data["process"]
+        task = process_data["task"]
+
+        if not exited:
+            # We caught this process between the time it sent a result and the
+            # time it exited. It's possible it's wedged, or that we were
+            # just lucky. Either way, we'll kill it off just to be safe.
+            p.kill()
+            # Reap it, so that its peak memory is known for the event below
+            await _wait_for_exit(p, 1)
+
+        elapsed_time = time.time() - process_data["start_time"]
+        peak_memory_gb = _peak_memory_gb(p)
+        if retry == "exception":
+            if count:
+                self._num_tasks_exception += 1
+                if self._data.retry_on_exception:
+                    self._num_tasks_retried += 1
+                else:
+                    self._num_tasks_not_retried += 1
+            logger.warning(
+                f"Worker #{worker_id} reported task {task['task_id']} raised "
+                f"an unhandled exception in {elapsed_time:.1f} seconds, "
+                f"{'retrying' if self._data.retry_on_exception else 'not retrying'}: "
+                f"{result}"
+            )
+            await self._log_task_exception(
+                task["task_id"],
+                retry=self._data.retry_on_exception,
+                elapsed_time=elapsed_time,
+                exception=result,
+                peak_memory_gb=peak_memory_gb,
+            )
+            if self._data.retry_on_exception:
+                await self._queue_retry_task_with_logging(task)
+            else:
+                await self._queue_acknowledge_task_with_logging(task)
+        elif retry == "memory_error":
+            if count:
+                self._num_tasks_memory_exceeded += 1
+            if count:
+                self._num_tasks_not_retried += 1
+            logger.warning(
+                f"Worker #{worker_id} reported task {task['task_id']} exceeded "
+                "the memory limit"
+                f"{f' of {self._data.max_memory_allowed_per_task} GB' if self._data.max_memory_allowed_per_task is not None else ''} "
+                f"in {elapsed_time:.1f} seconds; not retrying"
+            )
+            await self._log_task_exception(
+                task["task_id"],
+                retry=False,
+                elapsed_time=elapsed_time,
+                exception=result,
+                peak_memory_gb=peak_memory_gb,
+            )
+            await self._queue_acknowledge_task_with_logging(task)
+        elif retry:
+            if count:
+                self._num_tasks_retried += 1
+            logger.info(
+                f"Worker #{worker_id} reported task {task['task_id']} completed "
+                f"in {elapsed_time:.1f} seconds but will be retried; result: "
+                f"{result}"
+            )
+            await self._log_task_completed(
+                task["task_id"],
+                retry=True,
+                elapsed_time=elapsed_time,
+                result=result,
+                peak_memory_gb=peak_memory_gb,
+            )
+            await self._queue_retry_task_with_logging(task)
+        else:
+            if count:
+                self._num_tasks_not_retried += 1
+            logger.info(
+                f"Worker #{worker_id} reported task {task['task_id']} completed "
+                f"in {elapsed_time:.1f} seconds with no retry; result: {result}"
+            )
+            await self._log_task_completed(
+                task["task_id"],
+                retry=False,
+                elapsed_time=elapsed_time,
+                result=result,
+                peak_memory_gb=peak_memory_gb,
+            )
+            await self._queue_acknowledge_task_with_logging(task)
+        del self._processes[worker_id]
+
+    async def _handle_exited_process(
+        self, worker_id: int, process_data: dict[str, Any], retry: bool
+    ) -> None:
+        """Report a task whose process exited without a result, and settle its message.
+
+        If this raises, as when the event can't be sent, the process is still tracked and
+        its exit is handled again on the next pass.
+
+        Parameters:
+            worker_id: The task's worker number.
+            process_data: The task's entry in _processes.
+            retry: Whether to retry the task, as decided when its exit was first seen.
+        """
+        # Counted once, though an exit whose event could not be sent is handled again
+        count = not process_data.get("counted")
+        process_data["counted"] = True
+        # Every count is made before the event is sent, which can fail
+        if count:
+            self._num_tasks_exited += 1
+            if retry:
+                self._num_tasks_retried += 1
+            else:
+                self._num_tasks_not_retried += 1
+        try:
+            exit_code = process_data["process"].exitcode
+        except Exception:  # pragma: no cover
+            exit_code = None
+        task = process_data["task"]
+        elapsed_time = time.time() - process_data["start_time"]
+        peak_memory_gb = _peak_memory_gb(process_data["process"])
+        peak_text = f" at a peak of {peak_memory_gb:.3f} GB" if peak_memory_gb is not None else ""
+        logger.warning(
+            f"Worker #{worker_id} (PID {process_data['process'].pid}) processing "
+            f'task "{task["task_id"]}" exited prematurely in {elapsed_time:.1f} '
+            f"seconds{peak_text} with exit code {exit_code}; "
+            f"{'retrying' if retry else 'not retrying'}"
+        )
+        await self._log_task_exited(
+            task["task_id"],
+            retry=retry,
+            elapsed_time=elapsed_time,
+            exit_code=exit_code,
+            peak_memory_gb=peak_memory_gb,
+        )
+
+        # The queue does what the event said. A termination notice or
+        # shutdown signal can set retry_on_exit while the event is being
+        # sent, and a task the event called finished must not be requeued.
+        if retry:
+            await self._queue_retry_task_with_logging(task)
+        else:
+            # If we're not retrying on exit, mark it as complete
+            await self._queue_acknowledge_task_with_logging(task)
+
+        del self._processes[worker_id]
 
     async def _wait_for_shutdown(self, interval: float = 0.5) -> None:
         """Wait for the shutdown event and then clean up."""
@@ -1627,6 +1766,7 @@ class Worker:
                     logger.warning("Instance termination notice received")
                     if self._data.termination_event is not None:
                         self._data.termination_event.set()
+                    self._retry_interrupted_tasks()
                     await self._log_spot_termination()
                     # When the termination actually occurs, we don't need to do anything;
                     # this instance will simply stop running. If the workers were in the
@@ -1692,11 +1832,24 @@ class Worker:
                 return True
             return False
 
+        # The metadata request blocks for up to its timeout, and this runs every few
+        # seconds on the event loop that also feeds tasks and renews their leases.
+        return await asyncio.to_thread(self._query_termination_notice)
+
+    def _query_termination_notice(self) -> bool:
+        """Ask the provider's metadata server whether this instance is being reclaimed.
+
+        Returns:
+            True if the instance is scheduled for termination, False otherwise or if
+            the metadata server could not be reached.
+        """
         try:
             if self._data.provider == "AWS":
-                # AWS spot termination check
+                # AWS spot termination check. This returns 404 until an interruption is
+                # scheduled, and 401 without a token on an instance that requires IMDSv2.
                 response = requests.get(
                     "http://169.254.169.254/latest/meta-data/spot/instance-action",
+                    headers=self._aws_metadata_headers(),
                     timeout=2,
                 )
                 return response.status_code == 200
@@ -1744,45 +1897,72 @@ class Worker:
 
                 if tasks:
                     for task in tasks:
-                        if self._task_skip_count is not None and self._task_skip_count > 0:
-                            self._task_skip_count -= 1
-                            logger.debug(f"Skipping task {task['task_id']}")
-                            continue
-                        if self._tasks_remaining is not None:
-                            if self._tasks_remaining <= 0:
-                                break
-                            self._tasks_remaining -= 1
-                            logger.info("Remaining tasks: %d", self._tasks_remaining)
-
                         async with self._process_ops_semaphore:
-                            # Start a new process for this task
-                            worker_id = self._next_worker_id
-                            self._next_worker_id += 1
-                            p = _TASK_PROCESS_CLASS(
-                                target=self._worker_process_main,
-                                args=(
-                                    worker_id,
-                                    self._user_worker_function,
-                                    self._data,
-                                    task["task_id"],  # Can't pass in task because it may have
-                                    task["data"],  # non-serializable fields
-                                    self._result_queue,
-                                ),
+                            # Checked holding the semaphore, which may have been waited for:
+                            # a notice or signal that came while these were being received,
+                            # or while this waited, means they are given back for a worker
+                            # that is staying, rather than started here or held until they
+                            # time out
+                            give_back = (
+                                self._data.received_shutdown_request
+                                or self._data.received_termination_notice
                             )
-                            p.daemon = True  # Guarantees exit when main process dies
-                            p.start()
-                            self._processes[worker_id] = {
-                                "worker_id": worker_id,
-                                "process": p,
-                                "start_time": time.time(),
-                                "last_renewal_time": time.time(),
-                                "task": task,
-                            }
-                            logger.info(f"Started single-task worker #{worker_id} (PID {p.pid})")
-                            logger.debug(
-                                f"Queued task {task['task_id']}, active tasks: "
-                                f"{len(self._processes)}"
-                            )
+                            if not give_back:
+                                if self._task_skip_count is not None and self._task_skip_count > 0:
+                                    self._task_skip_count -= 1
+                                    logger.debug(f"Skipping task {task['task_id']}")
+                                    continue
+                                if self._tasks_remaining is not None:
+                                    if self._tasks_remaining <= 0:
+                                        break
+                                    self._tasks_remaining -= 1
+                                    logger.info("Remaining tasks: %d", self._tasks_remaining)
+
+                                # Start a new process for this task
+                                worker_id = self._next_worker_id
+                                self._next_worker_id += 1
+                                p = _TASK_PROCESS_CLASS(
+                                    target=self._worker_process_main,
+                                    args=(
+                                        worker_id,
+                                        self._user_worker_function,
+                                        self._data,
+                                        task["task_id"],  # Can't pass in task because it may
+                                        task["data"],  # have non-serializable fields
+                                        self._result_queue,
+                                    ),
+                                )
+                                p.daemon = True  # Guarantees exit when main process dies
+                                p.start()
+                                self._processes[worker_id] = {
+                                    "worker_id": worker_id,
+                                    "process": p,
+                                    "start_time": time.time(),
+                                    "last_renewal_time": time.time(),
+                                    "task": task,
+                                }
+                                logger.info(
+                                    f"Started single-task worker #{worker_id} (PID {p.pid})"
+                                )
+                                logger.debug(
+                                    f"Queued task {task['task_id']}, active tasks: "
+                                    f"{len(self._processes)}"
+                                )
+                        if give_back:
+                            if self._task_source is not None:
+                                # A task read from a local task file or factory can't be
+                                # put back
+                                logger.info(
+                                    f"Leaving task {task['task_id']} unstarted, since the "
+                                    "worker is shutting down"
+                                )
+                            else:
+                                # Outside the semaphore: returning it is a call to the queue
+                                logger.info(
+                                    f"Returning task {task['task_id']} to the queue unstarted, "
+                                    "since the worker is shutting down"
+                                )
+                                await self._queue_retry_task_with_logging(task)
                 else:
                     # If no tasks and using a local task file or function, we're done
                     if self._task_source is not None:
@@ -1804,6 +1984,10 @@ class Worker:
             processes_to_delete = []
             async with self._process_ops_semaphore:
                 for worker_id, process_data in self._processes.items():
+                    if "reported" in process_data:
+                        # The task finished and reported its result, which is waiting to
+                        # be handled again after its event could not be sent
+                        continue
                     start_time = process_data["start_time"]
                     p = process_data["process"]
                     task = process_data["task"]
@@ -1920,43 +2104,68 @@ class Worker:
                 if current_time - last_renewal_time >= renewal_check_interval:
                     renewal_needed = []
 
-                    async with self._process_ops_semaphore:
-                        for worker_id, process_data in self._processes.items():
-                            time_since_last_renewal = (
-                                current_time - process_data["last_renewal_time"]
-                            )
+                    # Chosen without the process semaphore, which the result handler holds
+                    # through a whole pass, sending events as it goes, and renewals must not
+                    # wait for that. Nothing here awaits, so nothing changes the processes
+                    # meanwhile; each one is rechecked before it is renewed.
+                    for worker_id, process_data in list(self._processes.items()):
+                        time_since_last_renewal = current_time - process_data["last_renewal_time"]
 
-                            # Renew if we haven't renewed recently and the task is still running
-                            if (
-                                time_since_last_renewal >= when_to_renew
-                                and process_data["process"].is_alive()
-                            ):
-                                renewal_needed.append((worker_id, process_data))
+                        # Renew if the task has finished with a result that is waiting to be
+                        # handled, at every check: what was granted last may have been cut
+                        # short to its max_runtime, and its message must not be handed out
+                        # meanwhile. Otherwise renew if we haven't renewed recently and the
+                        # task is still running.
+                        if "reported" in process_data or (
+                            time_since_last_renewal >= when_to_renew
+                            and process_data["process"].is_alive()
+                        ):
+                            renewal_needed.append((worker_id, process_data))
 
                     # Renew visibility timeouts
                     for worker_id, process_data in renewal_needed:
+                        # A task whose result is waiting to be handled is renewed at every
+                        # check, for three checks' worth: asking for the most the queue
+                        # allows can fail, as SQS refuses an extension that would end more
+                        # than 12 hours after the message was received
+                        extension = min(max_visibility, 3 * renewal_check_interval)
                         try:
-                            time_left = int(
-                                self._data.max_runtime - (current_time - process_data["start_time"])
-                            )
-                            if time_left <= 0:
-                                # Task has exceeded max runtime, don't renew
-                                continue
-
-                            # extend_message_visibility will automatically clip
-                            # to the maximum value allowed
-                            await self._task_queue.extend_message_visibility(
-                                process_data["task"]["ack_id"], time_left + 10
-                            )
+                            async with self._message_lock:
+                                # Rechecked, and decided, holding the message lock: before
+                                # this got it the task may have been handled, and its message
+                                # acknowledged or given back, which an extension must not
+                                # follow, or have finished with a result that is now waiting
+                                # to be handled
+                                if self._processes.get(
+                                    worker_id
+                                ) is not process_data or process_data["task"].get("settled"):
+                                    continue
+                                # A task whose result is waiting to be handled, after its
+                                # event could not be sent, is held until it is, so that no
+                                # other worker runs it meanwhile
+                                if "reported" not in process_data:
+                                    time_left = int(
+                                        self._data.max_runtime
+                                        - (time.time() - process_data["start_time"])
+                                    )
+                                    if time_left <= 0:
+                                        # Task has exceeded max runtime, don't renew
+                                        continue
+                                    extension = time_left + 10
+                                # extend_message_visibility will automatically clip
+                                # to the maximum value allowed
+                                await self._task_queue.extend_message_visibility(
+                                    process_data["task"]["ack_id"], extension
+                                )
                             process_data["last_renewal_time"] = current_time
                             logger.debug(
                                 f"Renewed visibility timeout for worker #{worker_id} "
-                                f"task {process_data['task']['task_id']} for {time_left + 10}s"
+                                f"task {process_data['task']['task_id']} for {extension}s"
                             )
                         except Exception as e:
                             logger.warning(
                                 f"Failed to renew visibility timeout for worker #{worker_id} "
-                                f"task {process_data['task']['task_id']} for {time_left + 10}s: {e}"
+                                f"task {process_data['task']['task_id']} for {extension}s: {e}"
                             )
                             # Continue with other renewals - we'll have more opportunities
                             # to try this one again

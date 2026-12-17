@@ -1664,12 +1664,17 @@ class GCPComputeInstanceManager(InstanceManager):
             "access_configs": [{"type": "ONE_TO_ONE_NAT", "name": "External NAT"}],
         }
 
-        # Prepare scheduling configuration for preemptible instances
+        # Prepare scheduling configuration for spot instances
         # https://cloud.google.com/python/docs/reference/compute/latest/google.cloud.compute_v1.types.Scheduling
+        # These are Spot VMs, not legacy preemptible VMs: the price is the same, but
+        # Compute Engine stops a preemptible VM after 24 hours whether or not its capacity
+        # is needed, and a Spot VM has no such limit. A reclaimed Spot VM is stopped rather
+        # than deleted, so the orchestrator can start it again.
         scheduling = {}
         if use_spot:
             scheduling = {
-                "preemptible": True,
+                "provisioning_model": "SPOT",
+                "instance_termination_action": "STOP",
                 "automatic_restart": False,
                 "on_host_maintenance": "TERMINATE",
             }

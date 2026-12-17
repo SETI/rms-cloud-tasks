@@ -338,6 +338,29 @@ they can be terminated at any time by the cloud provider with little notice. Whe
 spot instances, the worker will monitor for the instance to be terminated and will attempt
 to notify all running worker processes so they can exit gracefully.
 
+When a termination notice arrives (GCP gives about 30 seconds of warning, AWS about two
+minutes), the worker:
+
+- logs a warning and sends a ``spot_termination`` event (see :ref:`worker_logging_events`);
+- sets :attr:`~cloud_tasks.worker.WorkerData.received_termination_notice` for every task
+  process; and
+- stops starting new tasks, and returns any it was receiving from the queue at the time
+  so that another worker can run them (tasks read from a local task file or factory can't
+  be returned, and are left unstarted).
+
+Tasks that are still running when the instance goes are not acknowledged, so their queue
+messages become visible again and another worker runs them. That includes a task whose
+process is ended by the shutdown before the worker is: once a termination notice or a
+shutdown signal has arrived, a task process found to have exited without a result is
+retried whatever ``--retry-on-exit`` says, since it was interrupted rather than failed. One
+already found to have exited before then follows ``--retry-on-exit``. Two cases
+are left out: a task that ran past ``--max-runtime`` was ended for that, and is retried only
+if ``--retry-on-timeout`` says so; and tasks read from a local task file are never re-queued
+(see above). When the job is run with the
+``run`` command, the pool manager then brings the pool back to size: a reclaimed GCP
+instance is stopped rather than deleted, and is started again; otherwise a replacement is
+created (see :ref:`config_zones`).
+
 To simulate a spot termination notice and subsequent forced shutdown of the compute
 instance, you can use the ``--simulate-spot-termination-after`` and
 ``--simulate-spot-termination-delay`` arguments or the
@@ -349,7 +372,7 @@ notice, which is unpredictable.
 It is recommended that a task check for impending termination before starting to commit
 results to storage, as the writing and copying process may be interrupted by the
 destruction of the instance, resulting in a partial write. This can be done by checking
-the ``worker_data.received_termination_notice`` property. However, note that providers do not
+the :attr:`~cloud_tasks.worker.WorkerData.received_termination_notice` property. However, note that providers do not
 guarantee a particular instance lifetime after the termination notice is sent, so a worker
 must still be able to tolerate an unexpected shutdown at any point in its execution.
 
