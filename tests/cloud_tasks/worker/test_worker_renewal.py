@@ -1073,13 +1073,13 @@ async def test_visibility_renewal_skips_a_task_handled_meanwhile(
 
 
 @pytest.mark.asyncio
-async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
+async def test_visibility_renewal_decides_after_waiting_for_the_message_lock(
     mock_worker_function: Callable[..., Any],
 ) -> None:
     """A task that reports its result while its renewal waits gets a waiting result's extension.
 
     It was picked for renewal while running, near its max_runtime; by the time the
-    semaphore is free its result is waiting to be handled, and a renewal cut short to
+    message lock is free its result is waiting to be handled, and a renewal cut short to
     its runtime would let its message reach another worker.
     """
     with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
@@ -1109,20 +1109,17 @@ async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
         "task": {"task_id": "t1", "ack_id": "ack-1"},
     }
     worker._processes = {1: process_data}
-    real_acquire = worker._process_ops_semaphore.acquire
+    real_acquire = worker._message_lock.acquire
     acquisitions = [0]
 
     async def acquire() -> bool:
-        """Acquire the semaphore; before the renewal's acquisition, the task reports.
-
-        The first acquisition is the renewal worker's selection; the second is the
-        renewal itself, and the task reports its result while it waits for it.
+        """Acquire the message lock; the task reports its result while this waits.
 
         Returns:
             bool: What the real acquire returns.
         """
         acquisitions[0] += 1
-        if acquisitions[0] == 2:
+        if acquisitions[0] == 1:
             # While the renewal waits, the task finishes and its result is kept
             process_data["reported"] = (False, "done")
         return await real_acquire()
@@ -1139,9 +1136,86 @@ async def test_visibility_renewal_decides_after_waiting_for_the_semaphore(
         # Started so that its runtime is nearly used up when it is picked for renewal
         worker._data.max_runtime = 1000
         process_data["start_time"] = now + 202 - 990
-        with patch.object(worker._process_ops_semaphore, "acquire", side_effect=acquire):
+        with patch.object(worker._message_lock, "acquire", side_effect=acquire):
             with patch("asyncio.sleep", side_effect=stop):
                 await worker._visibility_renewal_worker()
 
     # Three checks of 100 seconds each
     mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 300)
+
+
+@pytest.mark.asyncio
+async def test_visibility_renewal_does_not_wait_for_result_handling(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """A renewal goes ahead while the result handler holds the process semaphore.
+
+    The handler holds it through a whole pass, sending events as it goes, which can take
+    longer than the visibility a task was last granted.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    mock_queue = AsyncMock()
+    mock_queue.get_max_visibility_timeout = MagicMock(return_value=1000)
+    worker._task_queue = mock_queue
+    now = 1_000_000.0
+    mock_process = MagicMock()
+    mock_process.is_alive.return_value = False
+    worker._processes = {
+        1: {
+            "worker_id": 1,
+            "process": mock_process,
+            "start_time": now - 1000,
+            "last_renewal_time": now,
+            "task": {"task_id": "t1", "ack_id": "ack-1"},
+            "reported": (False, "done"),
+        }
+    }
+    ticks = [now]
+
+    def clock() -> float:
+        """Return a time 101 seconds after the one returned before.
+
+        Returns:
+            float: The time.
+        """
+        ticks[0] += 101
+        return ticks[0]
+
+    async def stop(delay: float) -> None:
+        """Stop the renewal loop at its first pause.
+
+        Parameters:
+            delay: The pause asked for.
+        """
+        worker._running = False
+
+    await worker._process_ops_semaphore.acquire()  # The result handler is mid-pass
+    try:
+        with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
+            with patch("asyncio.sleep", side_effect=stop):
+                await asyncio.wait_for(worker._visibility_renewal_worker(), timeout=5)
+    finally:
+        worker._process_ops_semaphore.release()
+
+    mock_queue.extend_message_visibility.assert_awaited_once_with("ack-1", 300)
+
+
+@pytest.mark.asyncio
+async def test_settling_a_message_stops_its_renewals(
+    mock_worker_function: Callable[..., Any],
+) -> None:
+    """A task whose message has been acknowledged or given back is not extended again."""
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    mock_queue = AsyncMock()
+    worker._task_queue = mock_queue
+    acked = {"task_id": "t1", "ack_id": "ack-1"}
+    given_back = {"task_id": "t2", "ack_id": "ack-2"}
+
+    await worker._queue_acknowledge_task_with_logging(acked)
+    await worker._queue_retry_task_with_logging(given_back)
+
+    assert acked["settled"] is True
+    assert given_back["settled"] is True

@@ -980,6 +980,11 @@ class Worker:
         # Semaphores for synchronizing process operations
         self._process_ops_semaphore = asyncio.Semaphore(1)  # For process creation/monitoring
         self._task_queue_semaphore = asyncio.Semaphore(1)  # For task queue operations
+        # Held while a task's message is settled (acknowledged or given back) or has its
+        # visibility extended, and only for that one call, so that an extension never
+        # follows a settlement. It is never held while events are sent, unlike the
+        # process semaphore, so renewals don't wait for those.
+        self._message_lock = asyncio.Lock()
 
         # Register signal handlers
         signal.signal(signal.SIGINT, self._signal_handler)
@@ -1026,8 +1031,10 @@ class Worker:
     async def _queue_acknowledge_task_with_logging(self, task: dict[str, Any]) -> None:
         """Complete a task with logging of errors."""
         try:
-            async with self._task_queue_semaphore:
-                await self._task_queue.acknowledge_task(task["ack_id"])
+            async with self._message_lock:
+                async with self._task_queue_semaphore:
+                    await self._task_queue.acknowledge_task(task["ack_id"])
+                task["settled"] = True
         except Exception as e:
             logger.error(f"Error completing task {task['task_id']}: {e}", exc_info=True)
             await self._log_non_fatal_exception(traceback.format_exc())
@@ -1035,8 +1042,10 @@ class Worker:
     async def _queue_retry_task_with_logging(self, task: dict[str, Any]) -> None:
         """Fail a task with logging of errors."""
         try:
-            async with self._task_queue_semaphore:
-                await self._task_queue.retry_task(task["ack_id"])
+            async with self._message_lock:
+                async with self._task_queue_semaphore:
+                    await self._task_queue.retry_task(task["ack_id"])
+                task["settled"] = True
         except Exception as e:
             logger.error(f"Error failing task {task['task_id']}: {e}", exc_info=True)
             await self._log_non_fatal_exception(traceback.format_exc())
@@ -2095,22 +2104,23 @@ class Worker:
                 if current_time - last_renewal_time >= renewal_check_interval:
                     renewal_needed = []
 
-                    async with self._process_ops_semaphore:
-                        for worker_id, process_data in self._processes.items():
-                            time_since_last_renewal = (
-                                current_time - process_data["last_renewal_time"]
-                            )
+                    # Chosen without the process semaphore, which the result handler holds
+                    # through a whole pass, sending events as it goes, and renewals must not
+                    # wait for that. Nothing here awaits, so nothing changes the processes
+                    # meanwhile; each one is rechecked before it is renewed.
+                    for worker_id, process_data in list(self._processes.items()):
+                        time_since_last_renewal = current_time - process_data["last_renewal_time"]
 
-                            # Renew if the task has finished with a result that is waiting to
-                            # be handled, at every check: what was granted last may have been
-                            # cut short to its max_runtime, and its message must not be handed
-                            # out meanwhile. Otherwise renew if we haven't renewed recently and
-                            # the task is still running.
-                            if "reported" in process_data or (
-                                time_since_last_renewal >= when_to_renew
-                                and process_data["process"].is_alive()
-                            ):
-                                renewal_needed.append((worker_id, process_data))
+                        # Renew if the task has finished with a result that is waiting to be
+                        # handled, at every check: what was granted last may have been cut
+                        # short to its max_runtime, and its message must not be handed out
+                        # meanwhile. Otherwise renew if we haven't renewed recently and the
+                        # task is still running.
+                        if "reported" in process_data or (
+                            time_since_last_renewal >= when_to_renew
+                            and process_data["process"].is_alive()
+                        ):
+                            renewal_needed.append((worker_id, process_data))
 
                     # Renew visibility timeouts
                     for worker_id, process_data in renewal_needed:
@@ -2120,13 +2130,15 @@ class Worker:
                         # than 12 hours after the message was received
                         extension = min(max_visibility, 3 * renewal_check_interval)
                         try:
-                            async with self._process_ops_semaphore:
-                                # Rechecked, and decided, holding the semaphore: while this
-                                # waited for it the task may have been handled, and its message
+                            async with self._message_lock:
+                                # Rechecked, and decided, holding the message lock: before
+                                # this got it the task may have been handled, and its message
                                 # acknowledged or given back, which an extension must not
                                 # follow, or have finished with a result that is now waiting
-                                # to be handled. The result handler holds it while it does that.
-                                if self._processes.get(worker_id) is not process_data:
+                                # to be handled
+                                if self._processes.get(
+                                    worker_id
+                                ) is not process_data or process_data["task"].get("settled"):
                                     continue
                                 # A task whose result is waiting to be handled, after its
                                 # event could not be sent, is held until it is, so that no
