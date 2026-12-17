@@ -1219,3 +1219,150 @@ async def test_settling_a_message_stops_its_renewals(
 
     assert acked["settled"] is True
     assert given_back["settled"] is True
+
+
+def _renewal_worker_with_one_task(
+    mock_worker_function: Callable[..., Any],
+) -> tuple[Worker, AsyncMock, dict[str, Any]]:
+    """Make a worker with one task due for renewal, and a mock queue.
+
+    Parameters:
+        mock_worker_function: The worker function fixture.
+
+    Returns:
+        tuple: The worker, its mock queue, and the task.
+    """
+    with patch("sys.argv", ["worker.py", "--provider", "AWS", "--job-id", "test-job"]):
+        worker = Worker(mock_worker_function)
+    worker._running = True
+    mock_queue = AsyncMock()
+    mock_queue.get_max_visibility_timeout = MagicMock(return_value=1000)
+    worker._task_queue = mock_queue
+    task: dict[str, Any] = {"task_id": "t1", "ack_id": "ack-1"}
+    mock_process = MagicMock()
+    mock_process.is_alive.return_value = False
+    worker._processes = {
+        1: {
+            "worker_id": 1,
+            "process": mock_process,
+            "start_time": 0.0,
+            "last_renewal_time": 0.0,
+            "task": task,
+            "reported": (False, "done"),
+        }
+    }
+    return worker, mock_queue, task
+
+
+async def _run_one_renewal_pass(worker: Worker) -> None:
+    """Run the renewal loop for one pass, with a clock that makes the task due.
+
+    Parameters:
+        worker: The worker.
+    """
+    ticks = [1_000_000.0]
+
+    def clock() -> float:
+        """Return a time 101 seconds after the one returned before.
+
+        Returns:
+            float: The time.
+        """
+        ticks[0] += 101
+        return ticks[0]
+
+    real_sleep = asyncio.sleep
+
+    async def stop(delay: float) -> None:
+        """Stop the renewal loop at its first pause.
+
+        Parameters:
+            delay: The pause asked for.
+        """
+        worker._running = False
+        await real_sleep(0)
+
+    with patch("cloud_tasks.worker.worker.time.time", side_effect=clock):
+        with patch("asyncio.sleep", side_effect=stop):
+            await worker._visibility_renewal_worker()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["acknowledge", "retry"])
+async def test_settling_waits_for_an_extension_in_progress(
+    mock_worker_function: Callable[..., Any], settle: str
+) -> None:
+    """A message is acknowledged or given back only once an extension of it has finished.
+
+    Otherwise the extension could land after a retry and hide the task again.
+    """
+    worker, mock_queue, task = _renewal_worker_with_one_task(mock_worker_function)
+    extending = asyncio.Event()
+    finish_extension = asyncio.Event()
+    order: list[str] = []
+
+    async def extend(ack_id: str, seconds: int) -> None:
+        """Extend the message, pausing until the test lets it finish.
+
+        Parameters:
+            ack_id: The message's handle.
+            seconds: The extension asked for.
+        """
+        extending.set()
+        await finish_extension.wait()
+        order.append("extended")
+
+    async def settled(ack_id: str) -> None:
+        """Record that the message was settled.
+
+        Parameters:
+            ack_id: The message's handle.
+        """
+        order.append("settled")
+
+    mock_queue.extend_message_visibility = AsyncMock(side_effect=extend)
+    setattr(mock_queue, f"{settle}_task", AsyncMock(side_effect=settled))
+    helper = getattr(worker, f"_queue_{settle}_task_with_logging")
+
+    renewal = asyncio.create_task(_run_one_renewal_pass(worker))
+    await asyncio.wait_for(extending.wait(), timeout=5)
+    settling = asyncio.create_task(helper(task))
+    await asyncio.sleep(0.01)
+    assert order == []  # The settlement is waiting for the extension
+    finish_extension.set()
+    await asyncio.wait_for(asyncio.gather(renewal, settling), timeout=5)
+
+    assert order == ["extended", "settled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["acknowledge", "retry"])
+async def test_renewal_waits_for_a_settlement_in_progress_and_skips_it(
+    mock_worker_function: Callable[..., Any], settle: str
+) -> None:
+    """A renewal that comes while the message is being settled waits, then leaves it alone."""
+    worker, mock_queue, task = _renewal_worker_with_one_task(mock_worker_function)
+    settling_started = asyncio.Event()
+    finish_settlement = asyncio.Event()
+
+    async def settled(ack_id: str) -> None:
+        """Settle the message, pausing until the test lets it finish.
+
+        Parameters:
+            ack_id: The message's handle.
+        """
+        settling_started.set()
+        await finish_settlement.wait()
+
+    setattr(mock_queue, f"{settle}_task", AsyncMock(side_effect=settled))
+    helper = getattr(worker, f"_queue_{settle}_task_with_logging")
+
+    settling = asyncio.create_task(helper(task))
+    await asyncio.wait_for(settling_started.wait(), timeout=5)
+    renewal = asyncio.create_task(_run_one_renewal_pass(worker))
+    await asyncio.sleep(0.01)
+    mock_queue.extend_message_visibility.assert_not_awaited()
+    finish_settlement.set()
+    await asyncio.wait_for(asyncio.gather(settling, renewal), timeout=5)
+
+    mock_queue.extend_message_visibility.assert_not_awaited()
